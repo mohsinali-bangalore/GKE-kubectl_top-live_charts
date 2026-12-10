@@ -152,6 +152,7 @@ Click **Provision Artifactory…** in the controls card. The dialog asks for:
 | **Helm chart source** | **A configured Helm repo** (dropdown from `helm repo list`; `auth-jfrog` is preselected when present) or **username + password / identity token** for `https://charts.jfrog.io` |
 | **Image pull secret** | Name (default `auth-releases`). If it already exists in the namespace it is reused untouched; otherwise enter a registry username & password (or tick "same as chart repository") and it is created as a `kubernetes.io/dockerconfigjson` secret for `releases-authenticated-docker.jfrog.io` (same result as `kubectl create secret docker-registry`) |
 | **Custom values.yaml** *(optional)* | Upload a file or paste YAML. Merged on top of the registry/pull-secret values; the dialog's own settings (version, key secrets, TLS) win on conflict. It is rendered with `helm template` first (a bad file fails before anything is created), kept only in a temp file, and never logged |
+| **PostgreSQL database** | **Built-in** (default): the Artifactory chart's own PostgreSQL. **Dedicated**: a separate PostgreSQL deployed and verified *before* Artifactory — choose the **version** (13–17, e.g. `16` or `16.4`), **storage size** (default `50Gi`) and the password for the `artifactory` user (**Generate** available) |
 | **TLS (nginx)** | Self-signed (dev/test, default), HTTP only, or an existing `kubernetes.io/tls` secret. The current chart refuses to install without one of these |
 
 On **Provision** the server runs, in order, and shows live progress:
@@ -161,7 +162,38 @@ On **Provision** the server runs, in order, and shows live progress:
 3. `my-masterkey-secret` (key `master-key`) — created only if missing, never overwritten
 4. `my-joinkey-secret` (key `join-key`) — created only if missing, never overwritten
 5. Image pull secret (`auth-releases` by default) — created only if missing
-6. `helm upgrade --install artifactory <repo>/artifactory -n <ns> --set artifactory.masterKeySecretName=… --set artifactory.joinKeySecretName=… …`
+6. *(Dedicated PostgreSQL only)* create and verify the database — see below
+7. `helm upgrade --install artifactory <repo>/artifactory -n <ns> --set artifactory.masterKeySecretName=… --set artifactory.joinKeySecretName=… …`
+
+#### Dedicated PostgreSQL
+
+When "Dedicated PostgreSQL" is selected, the server creates, in the same namespace and **before** installing Artifactory:
+
+- Secret `postgresql-credentials` (random superuser password + the init SQL), Service `postgresql` (5432) and StatefulSet `postgresql` running the official image `postgres:<version>` (override the repository with `POSTGRES_IMAGE`) with a PVC of the chosen size.
+- On the first start of the empty data directory the init script runs:
+
+```sql
+CREATE USER artifactory WITH PASSWORD '<password>';
+CREATE DATABASE artifactory WITH OWNER=artifactory ENCODING='UTF8';
+GRANT ALL PRIVILEGES ON DATABASE artifactory TO artifactory;
+```
+
+- The job waits for the StatefulSet to roll out and then proves that `artifactory` can log in with the supplied password (over the pod IP — the official image trusts `127.0.0.1` without a password, so localhost would prove nothing). If a `postgresql` StatefulSet already exists it is **reused unchanged** and the password must match; a mismatch fails the job before Artifactory is touched.
+- Artifactory is then installed with these additional values (the password is sent on stdin and redacted from the log):
+
+```yaml
+postgresql:
+  enabled: false
+database:
+  allowNonPostgresql: false
+  type: postgresql
+  driver: org.postgresql.Driver
+  url: "jdbc:postgresql://postgresql:5432/artifactory"
+  user: artifactory
+  password: "<password>"
+```
+
+Notes: the database/user names are fixed to `artifactory`; the image is pulled from Docker Hub (not the JFrog registry), so set `POSTGRES_IMAGE` if your nodes can't reach it; switching an *existing* Artifactory release to a dedicated database does not migrate its data (the dialog warns).
 
 Helm also receives these values on stdin (`-f -`), so every image (Artifactory, nginx, router, PostgreSQL, init containers…) is pulled from the authenticated registry:
 
@@ -184,13 +216,13 @@ The `nginx.service.annotations` block (GKE **internal** load balancer) is contro
 
 Key values are sent to `kubectl` on stdin (never on the command line) and are redacted from the log. Chart-repo credentials are passed to `helm repo add --password-stdin` and live only in a temp directory that is deleted when the job ends; they are never written to your `repositories.yaml`. Helm is not run with `--wait`; Artifactory pods keep starting after the job reports success — watch the pod table. If a Helm release named `artifactory` already exists in the namespace it is **upgraded**. On success the dashboard switches to the new namespace.
 
-Extra env vars: `PROVISION_ENABLED` (`false` disables all write endpoints), `MASTER_KEY_SECRET_NAME`, `JOIN_KEY_SECRET_NAME`, `ARTIFACTORY_RELEASE_NAME`, `JFROG_CHART_REPO_URL`, `ARTIFACTORY_CHART_VERSION` (pin the chart), `JFROG_HELM_REPO_NAME` (preselected repo, default `auth-jfrog`), `JFROG_IMAGE_REGISTRY` (default `releases-authenticated-docker.jfrog.io`), `IMAGE_PULL_SECRET_NAME` (default `auth-releases`). Requires `helm` on `PATH` and RBAC to create namespaces/secrets and the chart's resources.
+Extra env vars: `PROVISION_ENABLED` (`false` disables all write endpoints), `MASTER_KEY_SECRET_NAME`, `JOIN_KEY_SECRET_NAME`, `ARTIFACTORY_RELEASE_NAME`, `JFROG_CHART_REPO_URL`, `ARTIFACTORY_CHART_VERSION` (pin the chart), `JFROG_HELM_REPO_NAME` (preselected repo, default `auth-jfrog`), `JFROG_IMAGE_REGISTRY` (default `releases-authenticated-docker.jfrog.io`), `IMAGE_PULL_SECRET_NAME` (default `auth-releases`), `POSTGRES_IMAGE` (default `postgres`, used for the dedicated database). Requires `helm` on `PATH` and RBAC to create namespaces/secrets and the chart's resources.
 
 | Method | Path | Purpose |
 |--------|------|---------|
 | `GET` | `/api/provision/config` | kube context, helm version, secret names, configured Helm repos |
 | `GET` | `/api/provision/artifactory/preflight?namespace=&pullSecret=` | What already exists in the namespace |
-| `POST` | `/api/provision/artifactory` | Start job: `{ namespace, version, masterKey?, joinKey?, tlsMode, tlsSecretName?, chartSource: "repo"\|"credentials", helmRepo?, chartUsername?, chartPassword?, pullSecretName?, registryUsername?, registryPassword? }` |
+| `POST` | `/api/provision/artifactory` | Start job: `{ namespace, version, masterKey?, joinKey?, tlsMode, tlsSecretName?, chartSource: "repo"\|"credentials", helmRepo?, chartUsername?, chartPassword?, pullSecretName?, registryUsername?, registryPassword?, dbMode?: "builtin"\|"dedicated", dbVersion?, dbStorage?, dbPassword? }` |
 | `GET` | `/api/provision/jobs/:id` | Job steps + log |
 
 ### Status bar

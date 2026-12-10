@@ -3,6 +3,23 @@ import crypto from "crypto";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
+import {
+  POSTGRES_IMAGE,
+  POSTGRES_NAME,
+  POSTGRES_SECRET,
+  DB_NAME,
+  DB_USER,
+  JDBC_URL,
+  DEFAULT_PG_VERSION,
+  DEFAULT_PG_STORAGE,
+  PG_MAJORS,
+  INIT_SQL_PREVIEW,
+  checkPgVersion,
+  checkPgStorage,
+  checkDbPassword,
+  postgresManifestList,
+  dedicatedDbValuesLines,
+} from "./postgres.js";
 
 /**
  * Provisioning: namespace + master/join key secrets + JFrog Artifactory (Helm).
@@ -35,6 +52,7 @@ const CHART_VERSION = process.env.ARTIFACTORY_CHART_VERSION || "";
 const KUBECTL_TIMEOUT_MS = 60_000;
 const HELM_TIMEOUT_MS = 6 * 60_000;
 const MAX_JOBS = 20;
+const PG_READY_TIMEOUT_S = 300;
 const MAX_CUSTOM_VALUES_BYTES = 256 * 1024;
 const MAX_LOG_LINES = 500;
 
@@ -128,6 +146,11 @@ async function inspectTarget(ns, pullSecretName = DEFAULT_PULL_SECRET) {
     masterKeySecretExists: false,
     joinKeySecretExists: false,
     release: null,
+    /** Pre-existing resources that a dedicated PostgreSQL would collide with / reuse. */
+    postgresName: POSTGRES_NAME,
+    postgresStatefulSetExists: false,
+    postgresServiceExists: false,
+    postgresSecretExists: false,
     masterKeySecretName: MASTER_KEY_SECRET,
     joinKeySecretName: JOIN_KEY_SECRET,
     releaseName: RELEASE_NAME,
@@ -155,6 +178,9 @@ async function inspectTarget(ns, pullSecretName = DEFAULT_PULL_SECRET) {
     if (info.namespaceExists) {
       info.masterKeySecretExists = await kubectlExists(["secret", MASTER_KEY_SECRET, "-n", ns]);
       info.joinKeySecretExists = await kubectlExists(["secret", JOIN_KEY_SECRET, "-n", ns]);
+      info.postgresStatefulSetExists = await kubectlExists(["statefulset", POSTGRES_NAME, "-n", ns]);
+      info.postgresServiceExists = await kubectlExists(["service", POSTGRES_NAME, "-n", ns]);
+      info.postgresSecretExists = await kubectlExists(["secret", POSTGRES_SECRET, "-n", ns]);
       info.pullSecretExists = await kubectlExists(["secret", pullSecretName, "-n", ns]);
       if (info.pullSecretExists) {
         const t = await exec("kubectl", ["get", "secret", pullSecretName, "-n", ns, "-o", "jsonpath={.type}"]);
@@ -245,11 +271,13 @@ function pullSecretManifest(ns, name, username, password) {
 }
 
 /**
- * Base values passed to Helm on stdin (`-f -`). Contains no credentials:
+ * Base values passed to Helm on stdin (`-f -`) — never on argv. Only contains a credential (the database
+ * password) when a dedicated PostgreSQL is selected, and the job log redacts it.
  *  - global: authenticated registry + pull secret
  *  - nginx:  GKE internal load balancer annotations (optional) and, for the self-signed TLS mode, generateSelfSignedCert
+ *  - postgresql/database: only for the dedicated database option (built-in = chart defaults)
  */
-export function baseValuesYaml(job) {
+export function baseValuesYaml(job, dbPassword = "") {
   const lines = [
     "global:",
     "  security:",
@@ -271,11 +299,12 @@ export function baseValuesYaml(job) {
     }
     if (selfSigned) lines.push("  generateSelfSignedCert: true");
   }
+  if (job.database.mode === "dedicated") lines.push(...dedicatedDbValuesLines(dbPassword));
   lines.push("");
   return lines.join("\n");
 }
 
-function newJob(ns, version, tls, chart, pullSecret, customValues, internalLb) {
+function newJob(ns, version, tls, chart, pullSecret, customValues, internalLb, database) {
   /** @type {Job} */
   const job = {
     id: crypto.randomUUID(),
@@ -285,6 +314,8 @@ function newJob(ns, version, tls, chart, pullSecret, customValues, internalLb) {
     chart,
     pullSecret,
     internalLb,
+    /** { mode, version?, storage? } — never contains the password. */
+    database,
     /** Metadata only — the file's content is never stored on the job. */
     customValues,
     status: "running",
@@ -312,9 +343,20 @@ function newJob(ns, version, tls, chart, pullSecret, customValues, internalLb) {
       { id: "master", label: `Secret ${MASTER_KEY_SECRET}`, status: "pending", detail: "" },
       { id: "join", label: `Secret ${JOIN_KEY_SECRET}`, status: "pending", detail: "" },
       { id: "pullsecret", label: `Image pull secret ${pullSecret.name} (${IMAGE_REGISTRY})`, status: "pending", detail: "" },
+      ...(database.mode === "dedicated"
+        ? [
+            {
+              id: "postgres",
+              label: `Dedicated PostgreSQL ${database.version} (StatefulSet ${POSTGRES_NAME}, ${database.storage}) — database ${DB_NAME}, user ${DB_USER}`,
+              status: "pending",
+              detail: "",
+            },
+            { id: "dbready", label: "PostgreSQL ready and artifactory user can log in", status: "pending", detail: "" },
+          ]
+        : []),
       {
         id: "helm",
-        label: `Install Artifactory ${version} (helm release ${RELEASE_NAME}, TLS: ${TLS_LABELS[tls.mode]}, ${internalLb ? "internal" : "default"} load balancer${customValues ? ", custom values" : ""})`,
+        label: `Install Artifactory ${version} (helm release ${RELEASE_NAME}, TLS: ${TLS_LABELS[tls.mode]}${database.mode === "dedicated" ? `, dedicated PostgreSQL ${database.version}` : ", built-in PostgreSQL"}, ${internalLb ? "internal" : "default"} load balancer${customValues ? ", custom values" : ""})`,
         status: "pending",
         detail: "",
       },
@@ -359,9 +401,9 @@ function helmValueArgs(job, valuesFile) {
 async function runJob(
   job,
   target,
-  { masterKey, joinKey, chartPassword, registryUsername, registryPassword, customValues }
+  { masterKey, joinKey, chartPassword, registryUsername, registryPassword, customValues, dbPassword }
 ) {
-  const secrets = [masterKey, joinKey, chartPassword, registryPassword].filter(Boolean);
+  const secrets = [masterKey, joinKey, chartPassword, registryPassword, dbPassword].filter(Boolean);
   const clean = (s) => {
     let t = String(s);
     for (const v of secrets) t = t.split(v).join("********");
@@ -458,7 +500,7 @@ async function runJob(
       log(`Using custom values file "${job.customValues.name}" (${job.customValues.lines} lines, ${job.customValues.bytes} bytes; content not logged).`);
       const tplArgs = ["template", RELEASE_NAME, chartRef, "--namespace", ns, ...helmValueArgs(job, valuesFile)];
       log(`$ helm template ${RELEASE_NAME} ${chartRef} -n ${ns} -f - -f <custom values> …`);
-      const t = await exec("helm", tplArgs, { timeoutMs: HELM_TIMEOUT_MS, env: helmEnv, input: baseValuesYaml(job) });
+      const t = await exec("helm", tplArgs, { timeoutMs: HELM_TIMEOUT_MS, env: helmEnv, input: baseValuesYaml(job, dbPassword) });
       if (t.code !== 0) throw new Error(`Custom values are not valid for this chart: ${msg(t)}`);
       step("values", "done", "renders OK with the chart");
     }
@@ -514,11 +556,104 @@ async function runJob(
       }
     }
 
-    // 5. Artifactory via Helm
+    // 5. Dedicated PostgreSQL (created and verified BEFORE Artifactory is installed)
+    if (job.database.mode === "dedicated") {
+      if (target.release) {
+        log(
+          "WARNING: a Helm release named " +
+            RELEASE_NAME +
+            " already exists in this namespace. Switching it to a different database does NOT migrate existing data."
+        );
+      }
+      current = "postgres";
+      step("postgres", "running");
+      if (target.postgresStatefulSetExists) {
+        log(`StatefulSet ${POSTGRES_NAME} already exists in ${ns}; reusing it unchanged.`);
+        step("postgres", "exists", "already exists — not modified");
+      } else {
+        const superuserPassword = crypto.randomBytes(24).toString("hex");
+        secrets.push(superuserPassword);
+        log(
+          `$ kubectl create -f - (Secret ${POSTGRES_SECRET}, Service ${POSTGRES_NAME}, StatefulSet ${POSTGRES_NAME}: ${POSTGRES_IMAGE}:${job.database.version}, ${job.database.storage})`
+        );
+        log(`Init SQL (runs once on the empty data directory):\n${INIT_SQL_PREVIEW}`);
+        const r = await exec("kubectl", ["create", "-f", "-"], {
+          input: postgresManifestList(ns, {
+            version: job.database.version,
+            storage: job.database.storage,
+            password: dbPassword,
+            superuserPassword,
+          }),
+        });
+        if (r.code !== 0) throw new Error(msg(r));
+        log(r.out.trim());
+        step("postgres", "done", "created");
+      }
+
+      current = "dbready";
+      step("dbready", "running");
+      log(`$ kubectl rollout status statefulset/${POSTGRES_NAME} -n ${ns} --timeout=${PG_READY_TIMEOUT_S}s`);
+      const w = await exec(
+        "kubectl",
+        ["rollout", "status", `statefulset/${POSTGRES_NAME}`, "-n", ns, `--timeout=${PG_READY_TIMEOUT_S}s`],
+        { timeoutMs: (PG_READY_TIMEOUT_S + 30) * 1000 }
+      );
+      if (w.code !== 0) {
+        const pods = await exec("kubectl", ["get", "pods", "-n", ns, "-l", `app=${POSTGRES_NAME}`, "-o", "wide"]);
+        log(pods.out.trim() || pods.err.trim());
+        throw new Error(
+          `PostgreSQL did not become ready: ${msg(w)} (check the pod events / PVC for ${POSTGRES_NAME}-0 in ${ns})`
+        );
+      }
+      log(w.out.trim());
+
+      // Prove the Artifactory login works (also catches a wrong password when an existing server is reused).
+      // The password is sent on stdin, not in the command line.
+      log(`Checking login: psql -U ${DB_USER} -d ${DB_NAME} on ${POSTGRES_NAME}-0`);
+      let lastErr = "";
+      let ok = false;
+      for (let i = 0; i < 10 && !ok; i++) {
+        const v = await exec(
+          "kubectl",
+          [
+            "exec",
+            "-i",
+            `${POSTGRES_NAME}-0`,
+            "-n",
+            ns,
+            "--",
+            "sh",
+            "-c",
+            // The official image trusts 127.0.0.1 without a password, so connect via the pod IP to really test the login.
+            'IFS= read -r PGPASSWORD; export PGPASSWORD; H=$(hostname -i | cut -d" " -f1); psql -h "$H" -U ' +
+              DB_USER +
+              " -d " +
+              DB_NAME +
+              ' -tAc "select 1"',
+          ],
+          { input: `${dbPassword}\n` }
+        );
+        if (v.code === 0 && v.out.trim() === "1") ok = true;
+        else {
+          lastErr = msg(v);
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+      }
+      if (!ok) {
+        throw new Error(
+          `Cannot log in to database ${DB_NAME} as ${DB_USER}: ${lastErr}. ` +
+            `If PostgreSQL already existed, the password you entered must match the existing ${DB_USER} user's password.`
+        );
+      }
+      log(`Login OK — Artifactory will use ${JDBC_URL}`);
+      step("dbready", "done", `${DB_USER}@${DB_NAME} reachable`);
+    }
+
+    // 6. Artifactory via Helm
     current = "helm";
     step("helm", "running");
     const args = ["upgrade", "--install", RELEASE_NAME, chartRef, "--namespace", ns, ...helmValueArgs(job, valuesFile)];
-    const valuesYaml = baseValuesYaml(job);
+    const valuesYaml = baseValuesYaml(job, dbPassword);
     log(
       `$ helm ${args.join(" ").replace(valuesFile || "\u0000", "<custom values>")}   # first -f (stdin):\n${valuesYaml}`
     );
@@ -605,6 +740,17 @@ export function registerProvisionRoutes(app) {
       masterKeySecretName: MASTER_KEY_SECRET,
       joinKeySecretName: JOIN_KEY_SECRET,
       imageRegistry: IMAGE_REGISTRY,
+      postgres: {
+        majors: PG_MAJORS,
+        defaultVersion: DEFAULT_PG_VERSION,
+        defaultStorage: DEFAULT_PG_STORAGE,
+        image: POSTGRES_IMAGE,
+        serviceName: POSTGRES_NAME,
+        database: DB_NAME,
+        user: DB_USER,
+        jdbcUrl: JDBC_URL,
+        initSqlPreview: INIT_SQL_PREVIEW,
+      },
       defaultPullSecretName: DEFAULT_PULL_SECRET,
       releaseName: RELEASE_NAME,
       chartRepoUrl: CHART_REPO_URL,
@@ -706,6 +852,22 @@ export function registerProvisionRoutes(app) {
         bytes: Buffer.byteLength(customValues, "utf8"),
       };
     }
+    // Database: the chart's built-in PostgreSQL (default) or a dedicated PostgreSQL deployed first.
+    const dbMode = String(req.body?.dbMode ?? "builtin");
+    if (!["builtin", "dedicated"].includes(dbMode)) {
+      return res.status(400).json({ error: "Invalid dbMode (builtin | dedicated)" });
+    }
+    let database = { mode: dbMode };
+    let dbPassword = "";
+    if (dbMode === "dedicated") {
+      const dbVersion = String(req.body?.dbVersion ?? DEFAULT_PG_VERSION).trim();
+      const dbStorage = String(req.body?.dbStorage ?? DEFAULT_PG_STORAGE).trim();
+      dbPassword = String(req.body?.dbPassword ?? "");
+      const dbErr = checkPgVersion(dbVersion) || checkPgStorage(dbStorage) || checkDbPassword(dbPassword);
+      if (dbErr) return res.status(400).json({ error: dbErr });
+      database = { mode: dbMode, version: dbVersion, storage: dbStorage };
+    }
+
     // GKE internal load balancer for nginx (default on).
     const internalLb = req.body?.internalLb !== false;
     const registryUsername = String(req.body?.registryUsername ?? "").trim();
@@ -726,6 +888,18 @@ export function registerProvisionRoutes(app) {
     if (!target.context) return res.status(500).json({ error: target.errors.join("; ") || "kubectl context unavailable" });
     if (!target.helmVersion) return res.status(500).json({ error: target.errors.join("; ") || "helm unavailable" });
     if (target.errors.length) return res.status(500).json({ error: target.errors.join("; ") });
+
+    if (
+      database.mode === "dedicated" &&
+      !target.postgresStatefulSetExists &&
+      (target.postgresServiceExists || target.postgresSecretExists)
+    ) {
+      return res.status(409).json({
+        error:
+          `Namespace ${ns} already has a Service "${POSTGRES_NAME}" or Secret "${POSTGRES_SECRET}" but no StatefulSet "${POSTGRES_NAME}". ` +
+          "Remove or rename them first, or choose the built-in database.",
+      });
+    }
 
     if (!target.masterKeySecretExists && !HEX_KEY_RE.test(masterKey)) {
       return res.status(400).json({
@@ -763,7 +937,7 @@ export function registerProvisionRoutes(app) {
       }
     }
 
-    const job = newJob(ns, version, tls, chart, { name: pullSecretName }, customValuesMeta, internalLb);
+    const job = newJob(ns, version, tls, chart, { name: pullSecretName }, customValuesMeta, internalLb, database);
     // Fire and forget; the client polls /api/provision/jobs/:id.
     runJob(job, target, {
       masterKey: target.masterKeySecretExists ? "" : masterKey,
@@ -772,6 +946,7 @@ export function registerProvisionRoutes(app) {
       registryUsername: target.pullSecretExists ? "" : registryUsername,
       registryPassword: target.pullSecretExists ? "" : registryPassword,
       customValues,
+      dbPassword,
     }).catch((e) => {
       job.status = "failed";
       job.error = String(e.message || e);

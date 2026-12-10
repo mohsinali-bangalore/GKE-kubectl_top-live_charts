@@ -1109,3 +1109,23 @@ canvas {
 .provision-values-text:disabled {
   opacity: 0.55;
 }
+
+.provision-db-dedicated {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #0f151d;
+}
+
+.provision-sql {
+  background: transparent;
+}
+
+.kubectl-modal-dialog .provision-sql-pre {
+  min-height: 0;
+  max-height: 11rem;
+  white-space: pre;
+}

@@ -405,6 +405,60 @@
             </div>
           </div>
 
+          <div class="provision-grid">
+            <div class="logs-control-group">
+              <label for="provision-db-mode">PostgreSQL database</label>
+              <select id="provision-db-mode" class="provision-select">
+                <option value="builtin" selected>Built-in (installed by the Artifactory chart)</option>
+                <option value="dedicated">Dedicated PostgreSQL (deployed first, separate StatefulSet)</option>
+              </select>
+              <span id="provision-db-hint" class="logs-hint muted">The chart's own PostgreSQL subchart is used; its version is pinned by the chart.</span>
+            </div>
+          </div>
+          <div id="provision-db-dedicated" class="provision-db-dedicated" hidden>
+            <div class="provision-key-block">
+              <div class="logs-control-group">
+                <label for="provision-db-version">PostgreSQL version</label>
+                <input id="provision-db-version" type="text" list="provision-db-version-list" value="16" spellcheck="false" />
+                <datalist id="provision-db-version-list"></datalist>
+                <span class="logs-hint muted">Official image <code id="provision-db-image">postgres</code> — a major (e.g. 16) or major.minor (16.4)</span>
+              </div>
+              <div class="logs-control-group">
+                <label for="provision-db-storage">Storage size</label>
+                <input id="provision-db-storage" type="text" value="50Gi" spellcheck="false" />
+                <span class="logs-hint muted">PersistentVolumeClaim for the data directory, e.g. 50Gi</span>
+              </div>
+              <div class="logs-control-group">
+                <label for="provision-db-password">Password for user <code>artifactory</code></label>
+                <div class="provision-key-row">
+                  <input id="provision-db-password" type="password" placeholder="8+ characters" spellcheck="false" autocomplete="new-password" />
+                  <button type="button" id="provision-db-gen">Generate</button>
+                </div>
+                <span id="provision-db-status" class="logs-hint muted"></span>
+              </div>
+            </div>
+            <details class="provision-values provision-sql">
+              <summary>What will be created</summary>
+              <div class="provision-values-body">
+                <p class="logs-hint muted">
+                  Service <code>postgresql</code> (port 5432), StatefulSet <code>postgresql</code> and Secret <code>postgresql-credentials</code>,
+                  created and verified <strong>before</strong> Artifactory is installed. Init SQL (runs once on the empty data directory):
+                </p>
+                <pre id="provision-db-sql" class="kubectl-output provision-sql-pre"></pre>
+                <p class="logs-hint muted">Artifactory is then installed with these extra values:</p>
+                <pre class="kubectl-output provision-sql-pre">postgresql:
+  enabled: false
+database:
+  allowNonPostgresql: false
+  type: postgresql
+  driver: org.postgresql.Driver
+  url: "jdbc:postgresql://postgresql:5432/artifactory"
+  user: artifactory
+  password: "********"</pre>
+              </div>
+            </details>
+          </div>
+
           <label class="logs-all-check">
             <input type="checkbox" id="provision-internal-lb" checked />
             Expose nginx on a GKE <strong>internal</strong> load balancer

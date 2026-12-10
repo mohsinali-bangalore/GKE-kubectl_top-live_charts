@@ -6,6 +6,8 @@
 const NS_RE = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
 const VERSION_RE = /^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z][0-9A-Za-z.-]*)?$/;
 const SECRET_NAME_RE = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/;
+const PG_VERSION_RE = /^(13|14|15|16|17)(\.\d{1,2})?$/;
+const PG_STORAGE_RE = /^[1-9]\d{0,4}Gi$/;
 const HEX_KEY_RE = /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{48}|[0-9a-fA-F]{64})$/;
 
 const $ = (id) => document.getElementById(id);
@@ -28,6 +30,17 @@ const els = {
   joinName: $("provision-join-name"),
   joinStatus: $("provision-join-status"),
   showKeys: $("provision-show-keys"),
+  dbMode: $("provision-db-mode"),
+  dbHint: $("provision-db-hint"),
+  dbGroup: $("provision-db-dedicated"),
+  dbVersion: $("provision-db-version"),
+  dbVersionList: $("provision-db-version-list"),
+  dbImage: $("provision-db-image"),
+  dbStorage: $("provision-db-storage"),
+  dbPassword: $("provision-db-password"),
+  dbGen: $("provision-db-gen"),
+  dbStatus: $("provision-db-status"),
+  dbSql: $("provision-db-sql"),
   internalLb: $("provision-internal-lb"),
   valuesDetails: $("provision-values-details"),
   valuesFile: $("provision-values-file"),
@@ -128,9 +141,48 @@ function syncForm() {
   const pullOk =
     pullNameOk && (!needPull || sameCreds || Boolean(els.regUser.value.trim() && els.regPass.value));
   els.internalLb.disabled = running;
+
+  // Database: built-in (chart default) or dedicated PostgreSQL deployed first.
+  const dedicated = els.dbMode.value === "dedicated";
+  els.dbGroup.hidden = !dedicated;
+  for (const el of [els.dbMode, els.dbVersion, els.dbStorage, els.dbPassword, els.dbGen]) el.disabled = running;
+  const dbConflict = Boolean(
+    target && dedicated && !target.postgresStatefulSetExists && (target.postgresServiceExists || target.postgresSecretExists)
+  );
+  const dbOk =
+    !dedicated ||
+    (PG_VERSION_RE.test(els.dbVersion.value.trim()) &&
+      PG_STORAGE_RE.test(els.dbStorage.value.trim()) &&
+      els.dbPassword.value.length >= 8 &&
+      !dbConflict);
+  if (dedicated && target) {
+    if (dbConflict) {
+      setText(
+        els.dbStatus,
+        `This namespace already has a Service "${target.postgresName}" or Secret "postgresql-credentials" but no StatefulSet. Remove them or use the built-in database.`,
+        "err-text"
+      );
+    } else if (target.postgresStatefulSetExists) {
+      setText(
+        els.dbStatus,
+        `StatefulSet "${target.postgresName}" already exists — it will be reused unchanged. The password must match the existing artifactory user's password (it is verified before Artifactory is installed).`,
+        "warn-text"
+      );
+    } else if (els.dbPassword.value && els.dbPassword.value.length < 8) {
+      setText(els.dbStatus, "Password must be at least 8 characters.", "err-text");
+    } else {
+      setText(els.dbStatus, "A new PostgreSQL will be created with this password.", "ok-text");
+    }
+  } else if (!dedicated) {
+    setText(els.dbStatus, "");
+  }
+  els.dbHint.textContent = dedicated
+    ? "A separate PostgreSQL StatefulSet is created and verified first; Artifactory's built-in database is disabled."
+    : "The chart's own PostgreSQL subchart is used; its version is pinned by the chart.";
   for (const el of [els.pullSecret, els.regSame, els.regUser, els.regPass]) el.disabled = running;
 
   syncValuesUi();
+  updateReleaseStatus();
   els.tlsSecretGroup.hidden = els.tlsMode.value !== "secret";
   const tlsOk = els.tlsMode.value !== "secret" || /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/.test(els.tlsSecret.value.trim());
 
@@ -138,13 +190,30 @@ function syncForm() {
   els.version.disabled = running;
   els.tlsMode.disabled = running;
   els.tlsSecret.disabled = running;
-  els.submit.disabled = running || !(nsOk && versionOk && target && toolsOk && masterOk && joinOk && tlsOk && chartOk && pullOk && !valuesTooBig());
+  els.submit.disabled = running || !(nsOk && versionOk && target && toolsOk && masterOk && joinOk && tlsOk && chartOk && pullOk && dbOk && !valuesTooBig());
 
   if (target && needMaster && els.masterKey.value && !masterOk) {
     setText(els.masterStatus, "Must be a hex string of 32, 48 or 64 characters.", "err-text");
   }
   if (target && needJoin && els.joinKey.value && !joinOk) {
     setText(els.joinStatus, "Must be a hex string of 32, 48 or 64 characters.", "err-text");
+  }
+}
+
+/** Status line about the Helm release (and a data-migration warning when switching to a dedicated DB). */
+function updateReleaseStatus() {
+  if (!target) return;
+  if (target.release) {
+    setText(
+      els.releaseStatus,
+      `Helm release "${target.releaseName}" already exists in this namespace (status: ${target.release.status}) — it will be upgraded.` +
+        (els.dbMode.value === "dedicated"
+          ? " Warning: switching an existing release to a dedicated database does not migrate its data."
+          : ""),
+      "warn-text"
+    );
+  } else {
+    setText(els.releaseStatus, `Helm release "${target.releaseName}" will be installed.`, "ok-text");
   }
 }
 
@@ -205,15 +274,7 @@ function renderTarget() {
     setText(els.pullStatus, `${target.pullSecretName} does not exist — it will be created (enter registry credentials below).`, "ok-text");
   }
 
-  if (target.release) {
-    setText(
-      els.releaseStatus,
-      `Helm release "${target.releaseName}" already exists in this namespace (status: ${target.release.status}) — it will be upgraded.`,
-      "warn-text"
-    );
-  } else {
-    setText(els.releaseStatus, `Helm release "${target.releaseName}" will be installed.`, "ok-text");
-  }
+  updateReleaseStatus();
   syncForm();
 }
 
@@ -368,6 +429,10 @@ async function submit(ev) {
         registryUsername: registryCreds().username,
         registryPassword: registryCreds().password,
         internalLb: els.internalLb.checked,
+        dbMode: els.dbMode.value,
+        dbVersion: els.dbMode.value === "dedicated" ? els.dbVersion.value.trim() : "",
+        dbStorage: els.dbMode.value === "dedicated" ? els.dbStorage.value.trim() : "",
+        dbPassword: els.dbMode.value === "dedicated" ? els.dbPassword.value : "",
         customValues: els.valuesText.value.trim() ? els.valuesText.value : "",
         customValuesName: valuesName,
         chartSource: els.chartSource.value,
@@ -382,6 +447,7 @@ async function submit(ev) {
     if (!r.ok) throw new Error(j.error || r.statusText);
     els.chartPass.value = "";
     els.regPass.value = "";
+    els.dbPassword.value = "";
     els.steps.hidden = false;
     els.log.hidden = false;
     els.log.textContent = "Started…";
@@ -442,6 +508,16 @@ async function loadConfig() {
     }
     els.masterName.textContent = `(${j.masterKeySecretName})`;
     els.joinName.textContent = `(${j.joinKeySecretName})`;
+    if (j.postgres) {
+      els.dbVersionList.replaceChildren();
+      for (const v of j.postgres.majors || []) {
+        const o = document.createElement("option");
+        o.value = v;
+        els.dbVersionList.appendChild(o);
+      }
+      els.dbImage.textContent = j.postgres.image || "postgres";
+      els.dbSql.textContent = j.postgres.initSqlPreview || "";
+    }
     if (j.imageRegistry) els.registry.textContent = j.imageRegistry;
     if (j.defaultPullSecretName && !els.pullSecret.value) els.pullSecret.value = j.defaultPullSecretName;
     populateHelmRepos(j);
@@ -470,6 +546,7 @@ function openDialog() {
   els.submit.textContent = "Provision";
   els.masterKey.type = "password";
   els.joinKey.type = "password";
+  els.dbPassword.type = "password";
   setText(els.nsStatus, "");
   setText(els.context, "Cluster context: …");
   renderTarget();
@@ -497,6 +574,14 @@ document.addEventListener("keydown", (e) => {
 els.ns?.addEventListener("input", schedulePreflight);
 els.version?.addEventListener("input", syncForm);
 els.tlsMode?.addEventListener("change", syncForm);
+els.dbMode?.addEventListener("change", syncForm);
+els.dbVersion?.addEventListener("input", syncForm);
+els.dbStorage?.addEventListener("input", syncForm);
+els.dbPassword?.addEventListener("input", syncForm);
+els.dbGen?.addEventListener("click", () => {
+  els.dbPassword.value = randomHex(24);
+  syncForm();
+});
 els.valuesText?.addEventListener("input", () => {
   if (!els.valuesText.value.trim()) valuesName = "values.yaml";
   syncForm();
@@ -548,6 +633,7 @@ els.showKeys?.addEventListener("change", () => {
   const t = els.showKeys.checked ? "text" : "password";
   els.masterKey.type = t;
   els.joinKey.type = t;
+  els.dbPassword.type = t;
 });
 els.form?.addEventListener("submit", submit);
 

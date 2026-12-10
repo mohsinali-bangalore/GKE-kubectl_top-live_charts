@@ -272,6 +272,9 @@ function ensureGetPodsChart(ctx, prev, labels, datasets) {
 
 let currentRange = "15m";
 let currentNamespace = "default";
+let currentPollMs = 15000;
+/** @type {ReturnType<typeof setInterval> | null} */
+let uiRefreshTimer = null;
 
 function setStatus(el, health) {
   el.classList.remove("ok", "err");
@@ -282,44 +285,82 @@ function setStatus(el, health) {
   const age = health.lastPollAt ? `${Math.round((Date.now() - health.lastPollAt) / 1000)}s ago` : "never";
   if (health.ok) {
     el.classList.add("ok");
-    el.textContent = `Polling OK · last sample ${age} · ns ${health.activeNamespace} · every ${health.pollMs}ms`;
+    const pollSec = Math.round((health.pollMs || currentPollMs) / 1000);
+    el.textContent = `Polling OK · last sample ${age} · ns ${health.activeNamespace} · every ${pollSec}s`;
   } else {
     el.classList.add("err");
     el.textContent = `Poll error (${age}): ${health.lastPollError || "unknown"}`;
   }
 }
 
-function fillNamespaceSelect(namespaces, selected) {
+/** @type {Map<string, { name: string, status: string, age: string }>} */
+let namespaceInfoByName = new Map();
+
+function updateNamespaceMeta(name) {
+  const el = document.getElementById("namespace-meta");
+  if (!el) return;
+  if (!name) {
+    el.textContent = "";
+    el.hidden = true;
+    return;
+  }
+  const info = namespaceInfoByName.get(name);
+  if (!info) {
+    el.textContent = "";
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.innerHTML = `<span class="namespace-meta-label">Status</span> <span class="namespace-meta-status">${escapeHtml(info.status)}</span> <span class="namespace-meta-sep">·</span> <span class="namespace-meta-label">Age</span> <span class="namespace-meta-age">${escapeHtml(info.age)}</span>`;
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function fillNamespaceSelect(items, selected) {
   const sel = document.getElementById("namespace");
   if (!sel) return;
 
   const prev = sel.dataset.touched === "1" ? sel.value : selected || currentNamespace;
   sel.replaceChildren();
+  namespaceInfoByName = new Map();
 
-  if (!namespaces?.length) {
+  const rows = Array.isArray(items) ? [...items] : [];
+  for (const item of rows) {
+    if (item?.name) namespaceInfoByName.set(item.name, item);
+  }
+
+  if (!rows.length) {
     const o = document.createElement("option");
     o.value = "";
     o.textContent = "No namespaces found";
     sel.appendChild(o);
     sel.disabled = true;
+    updateNamespaceMeta("");
     return;
   }
 
   sel.disabled = false;
-  const set = new Set(namespaces);
-  if (prev && !set.has(prev)) {
+  if (prev && !namespaceInfoByName.has(prev)) {
+    namespaceInfoByName.set(prev, { name: prev, status: "—", age: "—" });
     const extra = document.createElement("option");
     extra.value = prev;
-    extra.textContent = `${prev} (current)`;
+    extra.textContent = prev;
     sel.appendChild(extra);
   }
-  for (const ns of namespaces) {
+  for (const item of rows) {
     const o = document.createElement("option");
-    o.value = ns;
-    o.textContent = ns;
+    o.value = item.name;
+    o.textContent = item.name;
     sel.appendChild(o);
   }
   if (prev) sel.value = prev;
+  updateNamespaceMeta(sel.value);
 }
 
 async function loadNamespaces() {
@@ -328,7 +369,10 @@ async function loadNamespaces() {
   if (!r.ok) throw new Error(j.error || r.statusText);
   const selected = j.activeNamespace || currentNamespace;
   if (j.activeNamespace) currentNamespace = j.activeNamespace;
-  fillNamespaceSelect(j.namespaces || [], selected);
+  const items = j.items?.length
+    ? j.items
+    : (j.namespaces || []).map((name) => ({ name, status: "—", age: "—" }));
+  fillNamespaceSelect(items, selected);
   return j;
 }
 
@@ -338,9 +382,16 @@ async function refreshHealth() {
     const r = await fetch("/api/health");
     const h = await r.json();
     setStatus(el, h);
-    const sel = document.getElementById("namespace");
     if (h.activeNamespace) currentNamespace = h.activeNamespace;
-    if (sel && !sel.dataset.touched && h.activeNamespace) sel.value = h.activeNamespace;
+    if (h.pollMs) {
+      currentPollMs = h.pollMs;
+      syncPollUiActive(currentPollMs);
+    }
+    const sel = document.getElementById("namespace");
+    if (sel && !sel.dataset.touched && h.activeNamespace) {
+      sel.value = h.activeNamespace;
+      updateNamespaceMeta(h.activeNamespace);
+    }
     return h;
   } catch (e) {
     el.classList.add("err");
@@ -406,6 +457,12 @@ function positionPodMenu(menu, clientX, clientY) {
   menu.style.top = `${Math.max(pad, y)}px`;
 }
 
+/** Log export only for Artifactory and Xray pods (name prefix). */
+function isJfrogExportLogsPod(podName) {
+  const n = String(podName || "").toLowerCase();
+  return n.startsWith("artifactory") || n.startsWith("xray");
+}
+
 function showPodActionMenu(clientX, clientY, podName) {
   const menu = document.getElementById("pod-action-menu");
   if (!menu) return;
@@ -413,9 +470,13 @@ function showPodActionMenu(clientX, clientY, podName) {
     hidePodActionMenu();
     return;
   }
+  const exportItem = isJfrogExportLogsPod(podName)
+    ? `<button type="button" class="pod-menu-item" role="menuitem" data-action="export-logs">Export logs</button>`
+    : "";
   menu.innerHTML = `
     <button type="button" class="pod-menu-item" role="menuitem" data-action="describe">Describe pod</button>
     <button type="button" class="pod-menu-item" role="menuitem" data-action="logs">View logs</button>
+    ${exportItem}
     <button type="button" class="pod-menu-item pod-menu-danger" role="menuitem" data-action="delete">Delete pod</button>
   `;
   menu.dataset.pod = podName;
@@ -645,6 +706,149 @@ function openLogsModal(podName) {
     });
 }
 
+/** @type {string | null} */
+let exportLogsModalPod = null;
+
+function podNameWithoutOrdinal(podName) {
+  return String(podName).replace(/-\d+$/, "");
+}
+
+function buildExportLogsCommand(pod, container) {
+  const base = podNameWithoutOrdinal(pod);
+  return (
+    `kubectl exec ${pod} -c ${container} -n ${currentNamespace} -- \\\n` +
+    `  tar czf - --warning=no-file-changed --ignore-failed-read /opt/jfrog/${base}/var/log/ > ${base}Logs.tar.gz`
+  );
+}
+
+function updateExportLogsPreview(pod, container) {
+  const pre = document.getElementById("export-logs-cmd-preview");
+  if (!pre) return;
+  pre.textContent = pod && container ? buildExportLogsCommand(pod, container) : "";
+}
+
+function openExportLogsModal(podName) {
+  if (!isJfrogExportLogsPod(podName)) return;
+  exportLogsModalPod = podName;
+  const backdrop = document.getElementById("modal-export-logs-backdrop");
+  const title = document.getElementById("export-logs-modal-title");
+  const sel = document.getElementById("export-logs-container-select");
+  const err = document.getElementById("export-logs-error");
+  const btn = document.getElementById("export-logs-download-btn");
+  if (!backdrop || !sel || !title) return;
+
+  title.textContent = `Export logs — ${podName}`;
+  err.hidden = true;
+  err.textContent = "";
+  btn.disabled = true;
+  sel.innerHTML = "";
+  const loadingOpt = document.createElement("option");
+  loadingOpt.value = "";
+  loadingOpt.textContent = "Loading containers…";
+  sel.appendChild(loadingOpt);
+  updateExportLogsPreview(podName, "");
+  backdrop.hidden = false;
+
+  const q = new URLSearchParams({ namespace: currentNamespace, pod: podName });
+  fetch(`/api/pod/containers?${q}`)
+    .then((r) => r.json().then((j) => ({ ok: r.ok, j })))
+    .then(({ ok, j }) => {
+      if (exportLogsModalPod !== podName || backdrop.hidden) return;
+      sel.innerHTML = "";
+      if (!ok) {
+        err.textContent = j.error || "Failed to load containers";
+        err.hidden = false;
+        return;
+      }
+      const containers = j.containers || [];
+      if (!containers.length) {
+        err.textContent = "No containers in pod spec.";
+        err.hidden = false;
+        const o = document.createElement("option");
+        o.value = "";
+        o.textContent = "No containers";
+        sel.appendChild(o);
+        return;
+      }
+      for (const n of containers) {
+        const o = document.createElement("option");
+        o.value = n;
+        o.textContent = n;
+        sel.appendChild(o);
+      }
+      sel.selectedIndex = 0;
+      btn.disabled = false;
+      updateExportLogsPreview(podName, sel.value);
+    })
+    .catch((e) => {
+      if (exportLogsModalPod !== podName || backdrop.hidden) return;
+      err.textContent = String(e.message || e);
+      err.hidden = false;
+    });
+}
+
+async function downloadExportLogs() {
+  const pod = exportLogsModalPod;
+  const sel = document.getElementById("export-logs-container-select");
+  const err = document.getElementById("export-logs-error");
+  const btn = document.getElementById("export-logs-download-btn");
+  const container = sel?.value?.trim();
+  if (!pod || !container) return;
+
+  const base = podNameWithoutOrdinal(pod);
+  const filename = `${base}Logs.tar.gz`;
+  const q = new URLSearchParams({ namespace: currentNamespace, pod, container });
+
+  if (btn) btn.disabled = true;
+  if (err) {
+    err.hidden = true;
+    err.textContent = "";
+  }
+  const status = document.getElementById("status");
+  if (status) {
+    status.classList.remove("err");
+    status.classList.add("ok");
+    status.textContent = `Exporting logs from ${pod}…`;
+  }
+
+  try {
+    const r = await fetch(`/api/pod/export-logs?${q}`);
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      throw new Error(j.error || r.statusText);
+    }
+    const blob = await r.blob();
+    if (!blob.size) throw new Error("Empty archive (no log files or path not found)");
+
+    let name = filename;
+    const cd = r.headers.get("Content-Disposition");
+    const m = cd?.match(/filename="?([^";\n]+)"?/);
+    if (m?.[1]) name = m[1];
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(url);
+
+    if (status) status.textContent = `Downloaded ${name}`;
+    closeModalById("modal-export-logs-backdrop");
+  } catch (e) {
+    if (err) {
+      err.textContent = String(e.message || e);
+      err.hidden = false;
+    }
+    if (status) {
+      status.classList.remove("ok");
+      status.classList.add("err");
+      status.textContent = String(e.message || e);
+    }
+  } finally {
+    if (btn) btn.disabled = !sel?.value;
+  }
+}
+
 function openDeleteConfirmModal(podName) {
   const backdrop = document.getElementById("modal-delete-backdrop");
   const nEl = document.getElementById("delete-pod-name");
@@ -656,30 +860,44 @@ function openDeleteConfirmModal(podName) {
   backdrop.hidden = false;
 }
 
+function openDeleteDoneModal(podName, namespace) {
+  const backdrop = document.getElementById("modal-delete-done-backdrop");
+  const nEl = document.getElementById("delete-done-pod-name");
+  const nsEl = document.getElementById("delete-done-pod-ns");
+  if (!backdrop || !nEl || !nsEl) return;
+  nEl.textContent = podName;
+  nsEl.textContent = namespace;
+  backdrop.hidden = false;
+}
+
 async function confirmDeletePod() {
   const backdrop = document.getElementById("modal-delete-backdrop");
   const podName = backdrop?.dataset?.pod;
   if (!podName) return;
 
+  const ns = currentNamespace;
   closeModalById("modal-delete-backdrop");
 
   const status = document.getElementById("status");
   if (status) {
     status.classList.remove("err");
     status.classList.add("ok");
-    status.textContent = "Pod delete request sent";
+    status.textContent = "Deleting pod…";
   }
 
-  const q = new URLSearchParams({ namespace: currentNamespace, pod: podName });
+  const q = new URLSearchParams({ namespace: ns, pod: podName });
   try {
     const r = await fetch(`/api/pod?${q}`, { method: "DELETE" });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || r.statusText);
-    if (status) {
-      status.textContent = `Deleted pod ${podName}. Refreshing…`;
-    }
     await redraw();
     await refreshHealth();
+    if (status) {
+      status.classList.remove("err");
+      status.classList.add("ok");
+      status.textContent = `Pod ${podName} deleted from namespace ${ns}`;
+    }
+    openDeleteDoneModal(podName, ns);
   } catch (e) {
     if (status) {
       status.classList.remove("ok");
@@ -718,6 +936,7 @@ function wirePodKubectlUi() {
     hidePodActionMenu();
     if (action === "describe") openDescribeModal(pod);
     else if (action === "logs") openLogsModal(pod);
+    else if (action === "export-logs") openExportLogsModal(pod);
     else if (action === "delete") openDeleteConfirmModal(pod);
   });
 
@@ -728,6 +947,7 @@ function wirePodKubectlUi() {
       const which = btn.getAttribute("data-modal-close");
       if (which === "describe") closeModalById("modal-describe-backdrop");
       if (which === "logs") closeLogsModal();
+      if (which === "export-logs") closeModalById("modal-export-logs-backdrop");
     });
   });
 
@@ -747,6 +967,20 @@ function wirePodKubectlUi() {
     startPodLogStreamFromForm();
   });
 
+  document.getElementById("export-logs-container-select")?.addEventListener("change", () => {
+    if (exportLogsModalPod) {
+      updateExportLogsPreview(exportLogsModalPod, document.getElementById("export-logs-container-select")?.value);
+    }
+  });
+
+  document.getElementById("export-logs-download-btn")?.addEventListener("click", () => {
+    downloadExportLogs();
+  });
+
+  document.getElementById("modal-export-logs-backdrop")?.addEventListener("click", (e) => {
+    if (e.target.id === "modal-export-logs-backdrop") closeModalById("modal-export-logs-backdrop");
+  });
+
   document.getElementById("modal-describe-backdrop")?.addEventListener("click", (e) => {
     if (e.target.id === "modal-describe-backdrop") closeModalById("modal-describe-backdrop");
   });
@@ -762,6 +996,14 @@ function wirePodKubectlUi() {
   document.getElementById("delete-no-btn")?.addEventListener("click", () => closeModalById("modal-delete-backdrop"));
   document.getElementById("delete-yes-btn")?.addEventListener("click", () => confirmDeletePod());
 
+  document.getElementById("delete-done-close-btn")?.addEventListener("click", () => {
+    closeModalById("modal-delete-done-backdrop");
+  });
+
+  document.getElementById("modal-delete-done-backdrop")?.addEventListener("click", (e) => {
+    if (e.target.id === "modal-delete-done-backdrop") closeModalById("modal-delete-done-backdrop");
+  });
+
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
     hidePodActionMenu();
@@ -769,7 +1011,9 @@ function wirePodKubectlUi() {
       closeLogsModal();
     }
     closeModalById("modal-describe-backdrop");
+    closeModalById("modal-export-logs-backdrop");
     closeModalById("modal-delete-backdrop");
+    closeModalById("modal-delete-done-backdrop");
   });
 }
 
@@ -859,17 +1103,20 @@ function renderPodTable(pods, updatedAt) {
     const name = document.createElement("td");
     name.className = "pod-name";
     name.textContent = p.name ?? "";
-    const phase = document.createElement("td");
-    phase.textContent = p.phase ?? "";
     const ready = document.createElement("td");
+    ready.className = "pod-ready";
     ready.textContent = p.ready ?? "";
     const status = document.createElement("td");
     status.className = "pod-status";
     status.textContent = p.status ?? "";
     const restarts = document.createElement("td");
-    restarts.className = "num";
+    restarts.className = "pod-restarts";
     restarts.textContent = String(p.restarts ?? "");
-    tr.append(name, phase, ready, status, restarts);
+    const node = document.createElement("td");
+    node.className = "pod-node";
+    node.textContent = p.node ?? "";
+    node.title = p.node ?? "";
+    tr.append(name, ready, status, restarts, node);
     tbody.appendChild(tr);
   }
 }
@@ -908,6 +1155,39 @@ async function redraw() {
   renderPodTable(data.podList || [], data.podListUpdatedAt ?? null);
 }
 
+function syncPollUiActive(pollMs) {
+  const sec = Math.round(pollMs / 1000);
+  document.querySelectorAll("#poll-group button").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.pollSeconds) === sec);
+  });
+}
+
+function startUiRefresh(pollMs) {
+  const ms = Math.max(5000, pollMs);
+  if (uiRefreshTimer) clearInterval(uiRefreshTimer);
+  uiRefreshTimer = setInterval(() => {
+    refreshHealth().catch(() => {});
+    redraw().catch(() => {});
+  }, ms);
+}
+
+async function applyPollInterval(pollSeconds) {
+  const r = await fetch("/api/poll-interval", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pollSeconds }),
+  });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    throw new Error(err.error || r.statusText);
+  }
+  const j = await r.json();
+  currentPollMs = j.pollMs;
+  syncPollUiActive(currentPollMs);
+  startUiRefresh(currentPollMs);
+  return j;
+}
+
 function wireRange() {
   document.getElementById("range-group").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-range]");
@@ -919,11 +1199,34 @@ function wireRange() {
   });
 }
 
+function wirePollInterval() {
+  document.getElementById("poll-group")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-poll-seconds]");
+    if (!btn) return;
+    const pollSeconds = Number(btn.dataset.pollSeconds);
+    if (!Number.isFinite(pollSeconds) || pollSeconds < 5) return;
+    document.querySelectorAll("#poll-group button").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    applyPollInterval(pollSeconds)
+      .then(() => refreshHealth())
+      .catch((err) => {
+        const el = document.getElementById("status");
+        if (el) {
+          el.classList.add("err");
+          el.textContent = String(err.message || err);
+        }
+      });
+  });
+}
+
 function wireForm() {
   const form = document.getElementById("ns-form");
   const sel = document.getElementById("namespace");
   sel?.addEventListener("change", () => {
-    if (sel) sel.dataset.touched = "1";
+    if (sel) {
+      sel.dataset.touched = "1";
+      updateNamespaceMeta(sel.value);
+    }
   });
   sel?.addEventListener("focus", () => {
     loadNamespaces().catch(() => {});
@@ -936,6 +1239,7 @@ function wireForm() {
       await applyNamespace(ns);
       currentNamespace = ns;
       if (sel) sel.dataset.touched = "";
+      updateNamespaceMeta(ns);
       await redraw();
       await refreshHealth();
     } catch (e) {
@@ -1046,8 +1350,28 @@ function wireChartZoom() {
   });
 }
 
+/** After "Provision Artifactory" succeeds: switch the dashboard to the new namespace. */
+function wireProvisionDone() {
+  document.addEventListener("provision:done", async (ev) => {
+    const ns = ev.detail?.namespace;
+    if (!ns) return;
+    try {
+      await applyNamespace(ns);
+      const sel = document.getElementById("namespace");
+      if (sel) sel.dataset.touched = "";
+      await loadNamespaces();
+      await redraw();
+      await refreshHealth();
+    } catch (e) {
+      console.error("provision:done", e);
+    }
+  });
+}
+
 async function boot() {
+  wireProvisionDone();
   wireRange();
+  wirePollInterval();
   wireForm();
   wireChartZoom();
   wireServicesCopy();
@@ -1055,17 +1379,13 @@ async function boot() {
   try {
     await loadNamespaces();
   } catch (e) {
-    const sel = document.getElementById("namespace");
-    if (sel) {
-      sel.replaceChildren();
-      const o = document.createElement("option");
-      o.value = currentNamespace;
-      o.textContent = `${currentNamespace} (list unavailable)`;
-      sel.appendChild(o);
-    }
+    fillNamespaceSelect([{ name: currentNamespace, status: "—", age: "—" }], currentNamespace);
     console.error("loadNamespaces:", e);
   }
-  await refreshHealth();
+  const health = await refreshHealth();
+  if (health?.pollMs) currentPollMs = health.pollMs;
+  syncPollUiActive(currentPollMs);
+  startUiRefresh(currentPollMs);
   try {
     await redraw();
   } catch (e) {
@@ -1073,10 +1393,6 @@ async function boot() {
     el.classList.add("err");
     el.textContent = String(e.message || e);
   }
-  setInterval(() => {
-    refreshHealth().catch(() => {});
-    redraw().catch(() => {});
-  }, 5000);
   setInterval(() => {
     loadNamespaces().catch(() => {});
   }, 60000);

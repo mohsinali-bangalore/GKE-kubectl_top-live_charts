@@ -106,6 +106,10 @@ h1 {
   border-top: 1px solid var(--border);
 }
 
+.poll-row {
+  margin-top: 0;
+}
+
 .label {
   font-size: 0.85rem;
   color: var(--muted);
@@ -133,6 +137,41 @@ h1 {
   color: var(--text);
   font: inherit;
   cursor: pointer;
+}
+
+.namespace-meta {
+  flex: 0 1 auto;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.namespace-meta[hidden] {
+  display: none;
+}
+
+.namespace-meta-label {
+  color: var(--muted);
+}
+
+.namespace-meta-status {
+  color: var(--ok);
+  font-weight: 500;
+}
+
+.namespace-meta-age {
+  color: #b8d7ff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.88em;
+}
+
+.namespace-meta-sep {
+  margin: 0 0.35rem;
+  color: var(--muted);
+}
+
+.ns-form-row {
+  flex-wrap: wrap;
+  align-items: center;
 }
 
 .namespace-hint {
@@ -266,15 +305,25 @@ button[type="submit"]:hover {
   font-size: 0.8rem;
 }
 
-.secrets-output {
-  min-height: 12rem;
+.secrets-card .panel-body {
+  min-height: 0;
+  max-height: 260px;
+}
+
+.secrets-output.kubectl-output {
+  flex: none;
+  display: block;
+  width: 100%;
+  min-height: 8rem;
   max-height: 240px;
+  overflow: auto;
+  overflow-x: auto;
   white-space: pre;
   word-break: normal;
 }
 
-.chart-zoom-slot .secrets-output {
-  max-height: min(72vh, 640px);
+.chart-zoom-slot .secrets-output.kubectl-output {
+  max-height: min(70vh, 560px);
 }
 
 .services-card {
@@ -325,15 +374,24 @@ button[type="submit"]:hover {
   cursor: text;
 }
 
-.services-output {
+.services-card .panel-body {
+  min-height: 0;
+}
+
+.services-output.kubectl-output {
+  flex: none;
+  display: block;
+  width: 100%;
   min-height: 8rem;
-  max-height: 320px;
+  max-height: 280px;
+  overflow: auto;
+  overflow-x: auto;
   white-space: pre;
   word-break: normal;
 }
 
-.chart-zoom-slot .services-output {
-  max-height: min(72vh, 640px);
+.chart-zoom-slot .services-output.kubectl-output {
+  max-height: min(70vh, 560px);
 }
 
 canvas {
@@ -417,6 +475,21 @@ canvas {
 
 .chart-zoom-slot .table-wrap {
   max-height: min(72vh, 640px);
+  overflow: auto;
+}
+
+/* Expanded pod table: show full Name / Node (no ellipsis) */
+.chart-zoom-slot .pod-table {
+  width: max-content;
+  min-width: 100%;
+}
+
+.chart-zoom-slot .pod-table .pod-name,
+.chart-zoom-slot .pod-table .pod-node {
+  max-width: none;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
 }
 
 .muted {
@@ -477,22 +550,35 @@ canvas {
 .pod-table .pod-name {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.8rem;
-  word-break: break-all;
-  max-width: 28rem;
+  max-width: 22rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pod-table .pod-status {
   color: #dbe6f7;
 }
 
-.pod-table .num {
-  text-align: right;
+.pod-table .pod-ready {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
-.pod-table th.num {
-  text-align: right;
+.pod-table .pod-restarts {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.pod-table .pod-node {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  color: #b8d7ff;
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pod-table tbody tr.pod-row-interactive {
@@ -617,21 +703,44 @@ canvas {
 }
 
 .kubectl-output {
-  flex: 1;
-  min-height: 10rem;
-  max-height: min(65vh, 520px);
   margin: 0;
   padding: 0.65rem 0.75rem;
-  overflow: auto;
   background: #0b1018;
   border: 1px solid var(--border);
   border-radius: 8px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.78rem;
   line-height: 1.45;
+  color: #dbe6f7;
+}
+
+/* Modals: grow within dialog, scroll inside pre */
+.kubectl-modal-dialog .kubectl-output {
+  flex: 1 1 auto;
+  min-height: 10rem;
+  max-height: min(65vh, 520px);
+  overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
-  color: #dbe6f7;
+}
+
+/* Dashboard kubectl panels: fixed height + vertical scroll (see .secrets-output / .services-output) */
+.secrets-output.kubectl-output,
+.services-output.kubectl-output {
+  scrollbar-color: #3a4a62 #0b1018;
+  scrollbar-width: thin;
+}
+
+.secrets-output.kubectl-output::-webkit-scrollbar,
+.services-output.kubectl-output::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.secrets-output.kubectl-output::-webkit-scrollbar-thumb,
+.services-output.kubectl-output::-webkit-scrollbar-thumb {
+  background: #3a4a62;
+  border-radius: 4px;
 }
 
 .kubectl-logs-output {
@@ -716,7 +825,28 @@ canvas {
   cursor: not-allowed;
 }
 
-.delete-confirm-text {
+.export-logs-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 1rem 1.25rem;
+  margin-bottom: 0.65rem;
+}
+
+.export-logs-cmd-label {
+  margin: 0 0 0.35rem;
+  font-size: 0.8rem;
+}
+
+.export-logs-cmd-preview {
+  min-height: 4.5rem;
+  max-height: 8rem;
+  margin-bottom: 0.5rem;
+  white-space: pre-wrap;
+}
+
+.delete-confirm-text,
+.delete-done-text {
   margin: 0.5rem 0 0;
   line-height: 1.5;
   color: var(--text);
@@ -758,4 +888,224 @@ canvas {
 
 .btn-delete-no:hover {
   filter: brightness(1.08);
+}
+
+/* ---- Provision Artifactory dialog ---- */
+.provision-open-btn {
+  background: linear-gradient(180deg, #2a4f86, #1f3a63);
+  border-color: #355a8f;
+}
+
+.provision-open-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.provision-context {
+  margin: 0 0 0.75rem;
+  font-size: 0.8rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.provision-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  overflow-y: auto;
+  flex-shrink: 1;
+}
+
+.provision-grid,
+.provision-key-block {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: 1rem 1.25rem;
+}
+
+.provision-key-block .logs-all-check {
+  grid-column: 1 / -1;
+}
+
+.provision-form input[type="text"],
+.provision-form input[type="password"] {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.4rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #0b1018;
+  color: var(--text);
+  font: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.85rem;
+}
+
+.provision-form input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.provision-key-row {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.provision-key-row button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.provision-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.ok-text {
+  color: var(--ok);
+}
+
+.warn-text {
+  color: #e6b84d;
+}
+
+.err-text {
+  color: var(--danger);
+}
+
+.provision-steps {
+  list-style: none;
+  margin: 0.85rem 0 0.5rem;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.provision-step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.2rem 0.6rem;
+  font-size: 0.88rem;
+}
+
+.provision-step-icon {
+  width: 1.1rem;
+  text-align: center;
+  color: var(--muted);
+}
+
+.provision-step-detail {
+  font-size: 0.78rem;
+}
+
+.provision-step-running .provision-step-icon {
+  color: var(--accent);
+}
+
+.provision-step-done .provision-step-icon,
+.provision-step-exists .provision-step-icon {
+  color: var(--ok);
+}
+
+.provision-step-failed .provision-step-icon,
+.provision-step-failed .provision-step-label {
+  color: var(--danger);
+}
+
+.kubectl-modal-dialog .provision-log {
+  min-height: 6rem;
+  max-height: 14rem;
+}
+
+.provision-select {
+  width: 100%;
+  padding: 0.4rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #0b1018;
+  color: var(--text);
+  font: inherit;
+}
+
+.provision-select:disabled {
+  opacity: 0.55;
+}
+
+.provision-grid [hidden] {
+  display: none !important;
+}
+
+.provision-registry {
+  display: block;
+  padding: 0.4rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #0b1018;
+  color: #b8d7ff;
+  font-size: 0.85rem;
+}
+
+.provision-values {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  background: #0f151d;
+}
+
+.provision-values summary {
+  cursor: pointer;
+  font-size: 0.88rem;
+  color: #c9d6ea;
+}
+
+.provision-values-badge {
+  margin-left: 0.5rem;
+  padding: 0.05rem 0.5rem;
+  border-radius: 999px;
+  background: #1f3a63;
+  color: #b8d7ff;
+  font-size: 0.72rem;
+}
+
+.provision-values-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.6rem;
+}
+
+.provision-values-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.provision-values-toolbar button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.provision-values-text {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 7rem;
+  padding: 0.5rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #0b1018;
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  tab-size: 2;
+  white-space: pre;
+}
+
+.provision-values-text:disabled {
+  opacity: 0.55;
 }

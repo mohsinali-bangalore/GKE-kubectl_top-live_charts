@@ -2,12 +2,26 @@ import express from "express";
 import { spawn } from "child_process";
 import path from "path";
 import { fileURLToPath } from "url";
+import { registerProvisionRoutes } from "./provision.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const PORT = Number(process.env.PORT) || 3847;
-const POLL_MS = Number(process.env.POLL_MS) || 15000;
 const MAX_SAMPLES = Number(process.env.MAX_SAMPLES) || 2000;
+
+/** Polling interval: multiples of 5s, minimum 5s, maximum 5m. */
+function normalizePollMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return 15000;
+  const sec = Math.round(n / 1000 / 5) * 5;
+  const clamped = Math.min(300, Math.max(5, sec));
+  return clamped * 1000;
+}
+
+const POLL_MS = normalizePollMs(Number(process.env.POLL_MS) || 15000);
+let activePollMs = POLL_MS;
+/** @type {ReturnType<typeof setInterval> | null} */
+let pollTimer = null;
 const DEFAULT_NAMESPACE = process.env.DEFAULT_NAMESPACE || "default";
 
 /** `kubectl logs -f --all-containers` defaults to 5 concurrent streams; raise for large pods (e.g. JFrog). */
@@ -56,6 +70,22 @@ function isValidPodName(name) {
 function isValidContainerName(name) {
   if (!name || typeof name !== "string" || name.length > 63) return false;
   return /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/i.test(name);
+}
+
+/** Log export is limited to Artifactory and Xray workload pods. */
+function isJfrogExportLogsPod(podName) {
+  const n = String(podName || "").toLowerCase();
+  return n.startsWith("artifactory") || n.startsWith("xray");
+}
+
+/** `artifactory-0` → `artifactory` for JFrog log paths under `/opt/jfrog/<base>/var/log/`. */
+function podNameWithoutOrdinal(podName) {
+  return String(podName).replace(/-\d+$/, "");
+}
+
+function isValidJfrogLogBase(base) {
+  if (!base || typeof base !== "string" || base.length > 63) return false;
+  return /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/i.test(base);
 }
 
 function runKubectl(args) {
@@ -226,6 +256,43 @@ function podRestarts(pod) {
   return n;
 }
 
+/** Relative age like kubectl (`598d`, `11h`, `33m`). */
+function formatRelativeAge(iso) {
+  if (!iso) return "";
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return "0s";
+  const sec = Math.floor(ms / 1000);
+  const min = Math.floor(sec / 60);
+  const hr = Math.floor(min / 60);
+  const day = Math.floor(hr / 24);
+  if (day >= 1) {
+    const remHr = hr % 24;
+    return remHr > 0 ? `${day}d${remHr}h` : `${day}d`;
+  }
+  if (hr >= 1) return `${hr}h`;
+  if (min >= 1) return `${min}m`;
+  return `${sec}s`;
+}
+
+/** RESTARTS column like `kubectl get pods -o wide` (e.g. `32 (11h ago)`). */
+function podRestartsWide(pod) {
+  const total = podRestarts(pod);
+  if (total === 0) return "0";
+  let latest = null;
+  const statuses = [
+    ...(pod?.status?.initContainerStatuses || []),
+    ...(pod?.status?.containerStatuses || []),
+  ];
+  for (const c of statuses) {
+    for (const st of [c?.lastState?.terminated, c?.state?.terminated]) {
+      const fin = st?.finishedAt;
+      if (fin && (!latest || new Date(fin) > new Date(latest))) latest = fin;
+    }
+  }
+  if (latest) return `${total} (${formatRelativeAge(latest)} ago)`;
+  return String(total);
+}
+
 /** READY column: ready / regular containers (matches default `kubectl get pods`). */
 function podReadyString(pod) {
   const cs = pod?.status?.containerStatuses;
@@ -275,21 +342,17 @@ function podStatusString(pod) {
   return phase;
 }
 
-/** One row per pod for the UI table. */
+/** One row per pod for the UI table (`kubectl get pods -o wide` columns). */
 function listPodsFromJson(text) {
   const j = JSON.parse(text);
   const items = Array.isArray(j.items) ? j.items : [];
-  const rows = items.map((pod) => {
-    const name = pod?.metadata?.name || "";
-    const phase = pod?.status?.phase || "Unknown";
-    return {
-      name,
-      phase,
-      ready: podReadyString(pod),
-      status: podStatusString(pod),
-      restarts: podRestarts(pod),
-    };
-  });
+  const rows = items.map((pod) => ({
+    name: pod?.metadata?.name || "",
+    ready: podReadyString(pod),
+    status: podStatusString(pod),
+    restarts: podRestartsWide(pod),
+    node: pod?.spec?.nodeName || "<none>",
+  }));
   rows.sort((a, b) => a.name.localeCompare(b.name));
   return rows;
 }
@@ -474,8 +537,18 @@ function buildGetPodsSeries(samples, rangeMs) {
 }
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(__dirname, "public")));
+registerProvisionRoutes(app);
+
+function startPollTimer() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => {
+    pollOnce().catch((e) => {
+      lastPollError = String(e.message || e);
+    });
+  }, activePollMs);
+}
 
 app.get("/api/health", (_req, res) => {
   res.json({
@@ -483,22 +556,57 @@ app.get("/api/health", (_req, res) => {
     lastPollAt,
     lastPollError,
     activeNamespace,
-    pollMs: POLL_MS,
+    pollMs: activePollMs,
   });
 });
 
-/** Cluster namespace names from `kubectl get namespaces -o json`. */
+/** Set kubectl poll interval (multiples of 5 seconds, minimum 5s). Body: `{ "pollMs": 15000 }` or `{ "pollSeconds": 15 }`. */
+app.post("/api/poll-interval", (req, res) => {
+  const raw = req.body?.pollMs ?? (req.body?.pollSeconds != null ? Number(req.body.pollSeconds) * 1000 : null);
+  if (raw == null) {
+    return res.status(400).json({ error: "pollMs or pollSeconds required" });
+  }
+  activePollMs = normalizePollMs(raw);
+  startPollTimer();
+  res.json({ pollMs: activePollMs, pollSeconds: activePollMs / 1000 });
+});
+
+/** Relative age like `kubectl get ns` (e.g. `598d`, `2d12h`, `33m`). */
+function formatNamespaceAge(creationTimestamp) {
+  if (!creationTimestamp) return "—";
+  return formatRelativeAge(creationTimestamp) || "0s";
+}
+
+/** `kubectl get ns -o json` → name, status, age. */
+function listNamespacesFromJson(text) {
+  const j = JSON.parse(text);
+  const items = (Array.isArray(j.items) ? j.items : [])
+    .map((item) => {
+      const name = item?.metadata?.name;
+      if (!name) return null;
+      return {
+        name,
+        status: item?.status?.phase || "Unknown",
+        age: formatNamespaceAge(item?.metadata?.creationTimestamp),
+      };
+    })
+    .filter(Boolean);
+  items.sort((a, b) => a.name.localeCompare(b.name));
+  return items;
+}
+
+/** Cluster namespaces (name, status, age) from `kubectl get namespaces -o json`. */
 app.get("/api/namespaces", async (_req, res) => {
   try {
     const out = await runKubectl(["get", "namespaces", "-o", "json"]);
-    const j = JSON.parse(out);
-    const namespaces = (Array.isArray(j.items) ? j.items : [])
-      .map((item) => item?.metadata?.name)
-      .filter((name) => typeof name === "string" && name.length > 0)
-      .sort((a, b) => a.localeCompare(b));
-    res.json({ namespaces, activeNamespace });
+    const items = listNamespacesFromJson(out);
+    res.json({
+      items,
+      namespaces: items.map((i) => i.name),
+      activeNamespace,
+    });
   } catch (e) {
-    res.status(500).json({ error: String(e.message || e), namespaces: [], activeNamespace });
+    res.status(500).json({ error: String(e.message || e), items: [], namespaces: [], activeNamespace });
   }
 });
 
@@ -601,6 +709,91 @@ app.get("/api/pod/containers", async (req, res) => {
 });
 
 /**
+ * Stream JFrog logs archive: `kubectl exec … -- tar czf - … /opt/jfrog/<base>/var/log/`
+ * Query: `namespace`, `pod`, `container` (required).
+ */
+app.get("/api/pod/export-logs", (req, res) => {
+  const ns = String(req.query.namespace || "");
+  const pod = String(req.query.pod || "");
+  const container = String(req.query.container || "");
+  if (!isValidNamespace(ns) || !isValidPodName(pod)) {
+    return res.status(400).json({ error: "Invalid namespace or pod name" });
+  }
+  if (!isJfrogExportLogsPod(pod)) {
+    return res.status(403).json({ error: "Log export is only supported for Artifactory and Xray pods" });
+  }
+  if (!container || !isValidContainerName(container)) {
+    return res.status(400).json({ error: "Invalid or missing container name" });
+  }
+
+  const logBase = podNameWithoutOrdinal(pod);
+  if (!isValidJfrogLogBase(logBase)) {
+    return res.status(400).json({ error: "Invalid pod name for JFrog log export" });
+  }
+
+  const logPath = `/opt/jfrog/${logBase}/var/log/`;
+  const filename = `${logBase}Logs.tar.gz`;
+  const args = [
+    "exec",
+    pod,
+    "-c",
+    container,
+    "-n",
+    ns,
+    "--",
+    "tar",
+    "czf",
+    "-",
+    "--warning=no-file-changed",
+    "--ignore-failed-read",
+    logPath,
+  ];
+
+  const child = spawn("kubectl", args, { env: process.env });
+  const errChunks = [];
+  let outBytes = 0;
+
+  child.stdout.on("data", (chunk) => {
+    if (outBytes === 0) {
+      res.setHeader("Content-Type", "application/gzip");
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.setHeader("Cache-Control", "no-store");
+    }
+    outBytes += chunk.length;
+    if (!res.writableEnded) res.write(chunk);
+  });
+
+  child.stderr.on("data", (d) => errChunks.push(d));
+
+  const failJson = (errMsg) => {
+    if (res.writableEnded || res.headersSent) return;
+    res.status(500).json({ error: errMsg });
+  };
+
+  child.on("close", (code) => {
+    const errText = Buffer.concat(errChunks).toString("utf8").trim();
+    if (outBytes === 0) {
+      failJson(errText || `kubectl exec exited ${code}`);
+      return;
+    }
+    // tar often exits 1 when files change during archive; stream is still valid
+    if (code !== 0 && code !== 1) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    if (!res.writableEnded) res.end();
+  });
+
+  child.on("error", (err) => failJson(err.message));
+
+  req.on("close", () => {
+    try {
+      child.kill("SIGTERM");
+    } catch (_) {}
+  });
+});
+
+/**
  * Live `kubectl logs -f` via Server-Sent Events (one message per line, JSON-encoded).
  * Query: `container=<name>` or `all=1` for `--all-containers=true`.
  * All-containers follow uses `--max-log-requests` (see `KUBECTL_LOGS_MAX_REQUESTS_ALL`, default 64).
@@ -681,11 +874,7 @@ app.get("/api/pod/logs", (req, res) => {
 
 app.listen(PORT, async () => {
   console.log(`GKE top UI → http://127.0.0.1:${PORT}`);
-  console.log(`Poll every ${POLL_MS}ms, namespace: ${activeNamespace}`);
+  console.log(`Poll every ${activePollMs / 1000}s, namespace: ${activeNamespace}`);
   await pollOnce().catch(() => {});
-  setInterval(() => {
-    pollOnce().catch((e) => {
-      lastPollError = String(e.message || e);
-    });
-  }, POLL_MS);
+  startPollTimer();
 });

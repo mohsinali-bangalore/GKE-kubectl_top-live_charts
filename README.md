@@ -12,7 +12,7 @@ A lightweight web dashboard for **Google Kubernetes Engine (GKE)** and any clust
 |------|-------------|-----|
 | **Nodes** | `kubectl top nodes` (+ allocatable % from `kubectl get nodes` when `%` columns are missing) | CPU & memory line charts |
 | **Pods** | `kubectl top pods -n <ns>` | CPU & memory line charts |
-| **Pod health** | `kubectl get pods -n <ns> -o json` | Phase stacked chart + total restarts; sortable table |
+| **Pod health** | `kubectl get pods -n <ns> -o json` | Phase stacked chart + total restarts; wide pod table |
 | **Secrets** | `kubectl get secrets -n <ns>` | Side panel (next to phase chart) |
 | **Services** | `kubectl get svc -n <ns>` | Copyable table above pod list |
 | **Namespaces** | `kubectl get namespaces` | Dropdown selector |
@@ -73,7 +73,7 @@ Environment variables (all optional):
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3847` | HTTP listen port |
-| `POLL_MS` | `15000` | Interval between background `kubectl` polls (ms) |
+| `POLL_MS` | `15000` (15s) | Initial poll interval (rounded to a **multiple of 5 seconds**, minimum **5s**, maximum **5m**) |
 | `MAX_SAMPLES` | `2000` | Max time-series points kept per series in memory |
 | `DEFAULT_NAMESPACE` | `default` | Namespace used until you pick another in the UI |
 | `KUBECTL_LOGS_MAX_REQUESTS_ALL` | `64` | When streaming **all** container logs, passed to `kubectl logs --max-log-requests` (valid range: 6–256) |
@@ -95,15 +95,19 @@ The server uses your current **`KUBECONFIG`** / default context—the same as ru
 
 ### Namespace
 
-1. Open the **Namespace** dropdown (populated from `kubectl get namespaces`).
-2. Choose a namespace and click **Apply**.
-3. Pod charts, phase chart, secrets, services, and the pod table switch to that namespace.
+1. Choose a namespace from the **dropdown** (populated from `kubectl get namespaces`).
+2. **Status** and **Age** for the selected namespace appear beside the dropdown (same fields as `kubectl get ns`).
+3. Click **Apply** to switch charts and tables to that namespace.
 
-The list refreshes when you focus the dropdown and every 60 seconds.
+The dropdown list refreshes when you focus it and every 60 seconds; Status/Age update when the selection changes.
 
 ### Time range
 
 Use **5m / 15m / 30m / 1h / 4h** to control the chart window. Legends for node/pod CPU and memory are ordered by **highest latest value** in that window.
+
+### Polling frequency
+
+Use **5s / 10s / 15s / 30s / 60s / 120s** to control how often the server runs `kubectl top` and related `get` commands. Values are always multiples of **5 seconds** (minimum **5s**). The status bar shows the active interval (e.g. `every 15s`). The UI refresh cycle matches the selected poll interval.
 
 ### Charts
 
@@ -118,7 +122,9 @@ Click the **expand** icon on any panel for a larger view. Node chart legends sho
 - **Secrets**: Raw output of `kubectl get secrets -n <ns>` beside the phase chart.
 - **Services**: Full-width, **selectable** text (drag to copy) plus **Copy all** for the whole block.
 
-### Pod table actions
+### Pod table
+
+Columns match **`kubectl get pods -n <ns> -o wide`**: **Name**, **Ready**, **Status**, **Restarts** (including `N (11h ago)` when applicable), **Node**.
 
 Click a pod row to open the menu:
 
@@ -126,12 +132,66 @@ Click a pod row to open the menu:
 |--------|---------|--------|
 | **Describe pod** | `kubectl describe pod` | Modal with full describe output |
 | **View logs** | `kubectl logs -f` | Pick a container, or **All containers**; click **Stream logs** |
+| **Export logs** | `kubectl exec … tar czf - … /opt/jfrog/<base>/var/log/` | **Artifactory & Xray pods only** (name starts with `artifactory` or `xray`); downloads `<base>Logs.tar.gz` |
 | **Delete pod** | `kubectl delete pod` | Confirmation (**YES** / **NO**); shows “Pod delete request sent” and closes the dialog |
 
 For logs:
 
 - Choose one container from the dropdown (grouped: main / init / ephemeral), or check **All containers**.
 - Large pods (e.g. JFrog) may need a higher `KUBECTL_LOGS_MAX_REQUESTS_ALL` when following all containers.
+
+### Provision Artifactory
+
+Click **Provision Artifactory…** in the controls card. The dialog asks for:
+
+| Field | Notes |
+|-------|-------|
+| **Namespace** | Created if missing; reused if it exists (`kube-*` is refused) |
+| **Artifactory version** | e.g. `7.98.9` → `artifactory.image.tag` (and `nginx.image.tag`) |
+| **Master key** / **Join key** | Hex string of 32, 48 or 64 chars (**Generate** = `openssl rand -hex 32` equivalent). Only needed if the secret does not already exist |
+| **Helm chart source** | **A configured Helm repo** (dropdown from `helm repo list`; `auth-jfrog` is preselected when present) or **username + password / identity token** for `https://charts.jfrog.io` |
+| **Image pull secret** | Name (default `auth-releases`). If it already exists in the namespace it is reused untouched; otherwise enter a registry username & password (or tick "same as chart repository") and it is created as a `kubernetes.io/dockerconfigjson` secret for `releases-authenticated-docker.jfrog.io` (same result as `kubectl create secret docker-registry`) |
+| **Custom values.yaml** *(optional)* | Upload a file or paste YAML. Merged on top of the registry/pull-secret values; the dialog's own settings (version, key secrets, TLS) win on conflict. It is rendered with `helm template` first (a bad file fails before anything is created), kept only in a temp file, and never logged |
+| **TLS (nginx)** | Self-signed (dev/test, default), HTTP only, or an existing `kubernetes.io/tls` secret. The current chart refuses to install without one of these |
+
+On **Provision** the server runs, in order, and shows live progress:
+
+1. Verify chart access first (`helm repo update <repo>` or, with credentials, `helm repo add` in a **temporary Helm config** + `helm show chart`) — nothing is created in the cluster if this fails
+2. `kubectl create namespace <ns>` (skipped if it exists)
+3. `my-masterkey-secret` (key `master-key`) — created only if missing, never overwritten
+4. `my-joinkey-secret` (key `join-key`) — created only if missing, never overwritten
+5. Image pull secret (`auth-releases` by default) — created only if missing
+6. `helm upgrade --install artifactory <repo>/artifactory -n <ns> --set artifactory.masterKeySecretName=… --set artifactory.joinKeySecretName=… …`
+
+Helm also receives these values on stdin (`-f -`), so every image (Artifactory, nginx, router, PostgreSQL, init containers…) is pulled from the authenticated registry:
+
+```yaml
+global:
+  security:
+    allowInsecureImages: true
+  imageRegistry: "releases-authenticated-docker.jfrog.io"
+  imagePullSecrets:
+    - auth-releases
+nginx:
+  service:
+    annotations:
+      networking.gke.io/load-balancer-type: "Internal"
+      networking.gke.io/internal-load-balancer-allow-global-access: "true"
+  generateSelfSignedCert: true
+```
+
+The `nginx.service.annotations` block (GKE **internal** load balancer) is controlled by the "Expose nginx on a GKE internal load balancer" checkbox (on by default). `generateSelfSignedCert: true` is included when TLS is "Self-signed"; for "HTTP only" or "Existing TLS secret" the matching `--set` flag is used instead.
+
+Key values are sent to `kubectl` on stdin (never on the command line) and are redacted from the log. Chart-repo credentials are passed to `helm repo add --password-stdin` and live only in a temp directory that is deleted when the job ends; they are never written to your `repositories.yaml`. Helm is not run with `--wait`; Artifactory pods keep starting after the job reports success — watch the pod table. If a Helm release named `artifactory` already exists in the namespace it is **upgraded**. On success the dashboard switches to the new namespace.
+
+Extra env vars: `PROVISION_ENABLED` (`false` disables all write endpoints), `MASTER_KEY_SECRET_NAME`, `JOIN_KEY_SECRET_NAME`, `ARTIFACTORY_RELEASE_NAME`, `JFROG_CHART_REPO_URL`, `ARTIFACTORY_CHART_VERSION` (pin the chart), `JFROG_HELM_REPO_NAME` (preselected repo, default `auth-jfrog`), `JFROG_IMAGE_REGISTRY` (default `releases-authenticated-docker.jfrog.io`), `IMAGE_PULL_SECRET_NAME` (default `auth-releases`). Requires `helm` on `PATH` and RBAC to create namespaces/secrets and the chart's resources.
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET` | `/api/provision/config` | kube context, helm version, secret names, configured Helm repos |
+| `GET` | `/api/provision/artifactory/preflight?namespace=&pullSecret=` | What already exists in the namespace |
+| `POST` | `/api/provision/artifactory` | Start job: `{ namespace, version, masterKey?, joinKey?, tlsMode, tlsSecretName?, chartSource: "repo"\|"credentials", helmRepo?, chartUsername?, chartPassword?, pullSecretName?, registryUsername?, registryPassword? }` |
+| `GET` | `/api/provision/jobs/:id` | Job steps + log |
 
 ### Status bar
 
@@ -162,6 +222,7 @@ Kubernetes API (via your kubeconfig)
 | `GET` | `/api/health` | Poll status, active namespace |
 | `GET` | `/api/namespaces` | List namespace names |
 | `POST` | `/api/namespace` | Set active namespace (`{ "namespace": "…" }`) |
+| `POST` | `/api/poll-interval` | Set poll interval (`{ "pollSeconds": 15 }` or `{ "pollMs": 15000 }`) |
 | `GET` | `/api/series?namespace=&range=&top=` | Chart series + pod table + secrets/services snapshots |
 | `GET` | `/api/pod/describe?namespace=&pod=` | Describe output |
 | `DELETE` | `/api/pod?namespace=&pod=` | Delete pod |

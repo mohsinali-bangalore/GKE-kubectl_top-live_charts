@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="/styles.css" />
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.6/dist/chart.umd.min.js" defer></script>
     <script src="/app.js" type="module" defer></script>
+    <script src="/provision.js" type="module" defer></script>
   </head>
   <body>
     <header class="header">
@@ -23,11 +24,12 @@
     </header>
 
     <section class="controls card">
-      <form id="ns-form" class="row">
+      <form id="ns-form" class="row ns-form-row">
         <label for="namespace">Namespace</label>
-        <select id="namespace" name="namespace" required aria-describedby="namespace-hint">
+        <select id="namespace" name="namespace" required aria-describedby="namespace-meta">
           <option value="">Loading namespaces…</option>
         </select>
+        <span id="namespace-meta" class="namespace-meta" aria-live="polite" hidden></span>
         <button type="submit">Apply</button>
       </form>
       <p id="namespace-hint" class="namespace-hint muted">Namespaces from <code>kubectl get namespaces</code></p>
@@ -41,6 +43,23 @@
           <button type="button" data-range="4h">4h</button>
         </div>
         <span class="hint">CPU &amp; memory charts: legend order = descending by latest value in the window</span>
+      </div>
+      <div class="row range-row poll-row">
+        <span class="label">Polling frequency</span>
+        <div class="segments" id="poll-group" role="group" aria-label="Polling frequency">
+          <button type="button" data-poll-seconds="5">5s</button>
+          <button type="button" data-poll-seconds="10">10s</button>
+          <button type="button" data-poll-seconds="15" class="active">15s</button>
+          <button type="button" data-poll-seconds="30">30s</button>
+          <button type="button" data-poll-seconds="60">60s</button>
+          <button type="button" data-poll-seconds="120">120s</button>
+        </div>
+        <span class="hint">How often the server runs <code>kubectl top</code> / <code>get</code> (min 5s, step 5s)</span>
+      </div>
+      <div class="row range-row provision-row">
+        <span class="label">Provision</span>
+        <button type="button" id="provision-open-btn" class="provision-open-btn">Provision Artifactory…</button>
+        <span class="hint">Create a namespace, key secrets and install JFrog Artifactory with Helm</span>
       </div>
     </section>
 
@@ -151,7 +170,7 @@
       <article class="card pod-table-card chart-span-full zoomable-card" data-panel="pod-table">
         <div class="panel-head pod-table-panel-head">
           <div class="panel-head-main">
-            <h2>Pods — name &amp; status</h2>
+            <h2>Pods — <code>kubectl get pods -o wide</code></h2>
             <p class="pod-table-meta muted" id="pod-table-meta"></p>
           </div>
           <button type="button" class="panel-enlarge" title="Enlarge" aria-label="Enlarge table">
@@ -166,10 +185,10 @@
               <thead>
                 <tr>
                   <th scope="col">Name</th>
-                  <th scope="col">Phase</th>
                   <th scope="col">Ready</th>
                   <th scope="col">Status</th>
-                  <th scope="col" class="num">Restarts</th>
+                  <th scope="col">Restarts</th>
+                  <th scope="col">Node</th>
                 </tr>
               </thead>
               <tbody id="pod-table-body"></tbody>
@@ -221,6 +240,28 @@
       </div>
     </div>
 
+    <div id="modal-export-logs-backdrop" class="kubectl-modal-backdrop" hidden>
+      <div class="kubectl-modal-dialog card kubectl-modal-wide" role="dialog" aria-modal="true" aria-labelledby="export-logs-modal-title">
+        <div class="kubectl-modal-toolbar">
+          <h2 id="export-logs-modal-title" class="kubectl-modal-title">Export logs</h2>
+          <button type="button" class="kubectl-modal-close" data-modal-close="export-logs" aria-label="Close">×</button>
+        </div>
+        <div class="export-logs-controls">
+          <div class="logs-control-group">
+            <label for="export-logs-container-select">Container</label>
+            <select id="export-logs-container-select"></select>
+          </div>
+          <button type="button" id="export-logs-download-btn" class="logs-start-btn">Download tar.gz</button>
+        </div>
+        <p class="export-logs-cmd-label muted">Command</p>
+        <pre id="export-logs-cmd-preview" class="kubectl-output export-logs-cmd-preview"></pre>
+        <p id="export-logs-error" class="kubectl-modal-error muted" hidden></p>
+        <div class="kubectl-modal-footer">
+          <button type="button" data-modal-close="export-logs">Close</button>
+        </div>
+      </div>
+    </div>
+
     <div id="modal-delete-backdrop" class="kubectl-modal-backdrop" hidden>
       <div class="kubectl-modal-dialog card kubectl-modal-narrow" role="alertdialog" aria-modal="true" aria-labelledby="delete-modal-title">
         <h2 id="delete-modal-title" class="kubectl-modal-title">Delete pod</h2>
@@ -230,6 +271,175 @@
         <div class="delete-confirm-actions">
           <button type="button" id="delete-yes-btn" class="btn-delete-yes">YES</button>
           <button type="button" id="delete-no-btn" class="btn-delete-no">NO</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="modal-delete-done-backdrop" class="kubectl-modal-backdrop" hidden>
+      <div class="kubectl-modal-dialog card kubectl-modal-narrow" role="dialog" aria-modal="true" aria-labelledby="delete-done-modal-title">
+        <h2 id="delete-done-modal-title" class="kubectl-modal-title">Pod deleted</h2>
+        <p class="delete-done-text">
+          Pod <strong id="delete-done-pod-name"></strong> deleted from namespace <strong id="delete-done-pod-ns"></strong>
+        </p>
+        <div class="kubectl-modal-footer">
+          <button type="button" id="delete-done-close-btn">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="modal-provision-backdrop" class="kubectl-modal-backdrop" hidden>
+      <div class="kubectl-modal-dialog card kubectl-modal-wide" role="dialog" aria-modal="true" aria-labelledby="provision-modal-title">
+        <div class="kubectl-modal-toolbar">
+          <h2 id="provision-modal-title" class="kubectl-modal-title">Provision JFrog Artifactory</h2>
+          <button type="button" class="kubectl-modal-close" id="provision-close-x" aria-label="Close">×</button>
+        </div>
+
+        <p id="provision-context" class="provision-context muted">Cluster context: …</p>
+
+        <form id="provision-form" class="provision-form" autocomplete="off">
+          <div class="provision-grid">
+            <div class="logs-control-group">
+              <label for="provision-namespace">Namespace</label>
+              <input id="provision-namespace" name="namespace" type="text" list="provision-ns-list" placeholder="e.g. artifactory-prod" spellcheck="false" required />
+              <datalist id="provision-ns-list"></datalist>
+              <span id="provision-ns-status" class="logs-hint muted"></span>
+            </div>
+            <div class="logs-control-group">
+              <label for="provision-version">Artifactory version</label>
+              <input id="provision-version" name="version" type="text" placeholder="e.g. 7.98.9" spellcheck="false" required />
+              <span class="logs-hint muted">Sets the image tag (<code>artifactory.image.tag</code>)</span>
+            </div>
+          </div>
+
+          <div class="provision-grid">
+            <div class="logs-control-group">
+              <label for="provision-chart-source">Helm chart source</label>
+              <select id="provision-chart-source" class="provision-select">
+                <option value="repo" selected>Use a configured Helm repo</option>
+                <option value="credentials">Enter username &amp; password (charts.jfrog.io)</option>
+              </select>
+              <span id="provision-chart-hint" class="logs-hint muted"></span>
+            </div>
+            <div class="logs-control-group" id="provision-repo-group">
+              <label for="provision-helm-repo">Helm repo</label>
+              <select id="provision-helm-repo" class="provision-select"></select>
+              <span class="logs-hint muted">From <code>helm repo list</code> on the server machine</span>
+            </div>
+          </div>
+          <div class="provision-grid" id="provision-cred-group" hidden>
+            <div class="logs-control-group">
+              <label for="provision-chart-user">Username</label>
+              <input id="provision-chart-user" type="text" placeholder="JFrog username / email" spellcheck="false" autocomplete="off" />
+            </div>
+            <div class="logs-control-group">
+              <label for="provision-chart-pass">Password / identity token</label>
+              <input id="provision-chart-pass" type="password" placeholder="password or access token" spellcheck="false" autocomplete="new-password" />
+              <span class="logs-hint muted">Used only for this run, in a temporary Helm config that is deleted afterwards.</span>
+            </div>
+          </div>
+
+          <div class="provision-key-block">
+            <div class="logs-control-group">
+              <label for="provision-master-key">Master key <span id="provision-master-name" class="muted"></span></label>
+              <div class="provision-key-row">
+                <input id="provision-master-key" type="password" placeholder="hex string, 32 / 48 / 64 chars" spellcheck="false" autocomplete="new-password" />
+                <button type="button" id="provision-master-gen">Generate</button>
+              </div>
+              <span id="provision-master-status" class="logs-hint muted"></span>
+            </div>
+            <div class="logs-control-group">
+              <label for="provision-join-key">Join key <span id="provision-join-name" class="muted"></span></label>
+              <div class="provision-key-row">
+                <input id="provision-join-key" type="password" placeholder="hex string, 32 / 48 / 64 chars" spellcheck="false" autocomplete="new-password" />
+                <button type="button" id="provision-join-gen">Generate</button>
+              </div>
+              <span id="provision-join-status" class="logs-hint muted"></span>
+            </div>
+            <label class="logs-all-check">
+              <input type="checkbox" id="provision-show-keys" />
+              Show keys
+            </label>
+          </div>
+
+          <div class="provision-key-block">
+            <div class="logs-control-group">
+              <label for="provision-pull-secret">Image pull secret</label>
+              <input id="provision-pull-secret" type="text" list="provision-pull-list" value="auth-releases" spellcheck="false" />
+              <datalist id="provision-pull-list"></datalist>
+              <span id="provision-pull-status" class="logs-hint muted"></span>
+            </div>
+            <div class="logs-control-group">
+              <label>Image registry</label>
+              <code id="provision-registry" class="provision-registry">releases-authenticated-docker.jfrog.io</code>
+              <span class="logs-hint muted">Applied as <code>global.imageRegistry</code> with <code>global.imagePullSecrets</code></span>
+            </div>
+          </div>
+          <div class="provision-key-block" id="provision-reg-cred-group" hidden>
+            <label class="logs-all-check" id="provision-reg-same-wrap" hidden>
+              <input type="checkbox" id="provision-reg-same" checked />
+              Use the same username &amp; password as the chart repository
+            </label>
+            <div class="logs-control-group" id="provision-reg-user-group">
+              <label for="provision-reg-user">Registry username</label>
+              <input id="provision-reg-user" type="text" spellcheck="false" autocomplete="off" />
+            </div>
+            <div class="logs-control-group" id="provision-reg-pass-group">
+              <label for="provision-reg-pass">Registry password / identity token</label>
+              <input id="provision-reg-pass" type="password" spellcheck="false" autocomplete="new-password" />
+            </div>
+          </div>
+
+          <div class="provision-grid">
+            <div class="logs-control-group">
+              <label for="provision-tls-mode">TLS (nginx)</label>
+              <select id="provision-tls-mode" class="provision-select">
+                <option value="selfsigned" selected>Self-signed certificate (dev/test)</option>
+                <option value="http">HTTP only (disable HTTPS)</option>
+                <option value="secret">Existing TLS secret…</option>
+              </select>
+              <span class="logs-hint muted">The chart refuses to install unless one of these is chosen.</span>
+            </div>
+            <div class="logs-control-group" id="provision-tls-secret-group" hidden>
+              <label for="provision-tls-secret">TLS secret name</label>
+              <input id="provision-tls-secret" type="text" placeholder="kubernetes.io/tls secret in the namespace" spellcheck="false" />
+            </div>
+          </div>
+
+          <label class="logs-all-check">
+            <input type="checkbox" id="provision-internal-lb" checked />
+            Expose nginx on a GKE <strong>internal</strong> load balancer
+            <span class="muted">(<code>networking.gke.io/load-balancer-type: Internal</code>, global access on)</span>
+          </label>
+
+          <details class="provision-values" id="provision-values-details">
+            <summary>Custom values.yaml <span class="muted">(optional)</span> <span id="provision-values-badge" class="provision-values-badge" hidden></span></summary>
+            <div class="provision-values-body">
+              <div class="provision-values-toolbar">
+                <input type="file" id="provision-values-file" accept=".yaml,.yml,text/yaml,text/plain" />
+                <button type="button" id="provision-values-clear">Clear</button>
+              </div>
+              <textarea id="provision-values-text" class="provision-values-text" rows="10" spellcheck="false" placeholder="# Paste or upload a Helm values.yaml to start Artifactory with it&#10;artifactory:&#10;  resources:&#10;    requests:&#10;      memory: 4Gi"></textarea>
+              <p class="logs-hint muted">
+                Merged on top of the registry/pull-secret values. Settings chosen in this dialog (version, key secrets, TLS) are applied last and take precedence.
+                The file is checked with <code>helm template</code> before anything is created, is kept only in a temporary file, and its content is never logged. Max 256&nbsp;KB.
+              </p>
+              <p id="provision-values-error" class="logs-hint err-text" hidden></p>
+            </div>
+          </details>
+
+          <p id="provision-release-status" class="logs-hint muted"></p>
+
+          <div class="provision-actions">
+            <button type="submit" id="provision-submit-btn" class="logs-start-btn" disabled>Provision</button>
+          </div>
+        </form>
+
+        <ol id="provision-steps" class="provision-steps" hidden></ol>
+        <pre id="provision-log" class="kubectl-output provision-log" hidden></pre>
+        <p id="provision-error" class="kubectl-modal-error muted" hidden></p>
+
+        <div class="kubectl-modal-footer">
+          <button type="button" id="provision-close-btn">Close</button>
         </div>
       </div>
     </div>

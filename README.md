@@ -58,6 +58,17 @@ npm start
 
 Open **http://127.0.0.1:3847** (default port).
 
+Run it in the background (detached from the terminal, survives closing the shell):
+
+```bash
+npm run start:bg     # start; prints the pid
+npm run status       # running? (exit 1 if not)
+npm run stop         # stop it
+npm run restart      # stop, then start
+```
+
+Output goes to `logs/server.log` and the pid to `logs/server.pid` (both git-ignored). Starting again while it is already running does nothing. If the port is already taken (for example by a server started with `npm start` in another terminal), `start:bg` refuses to start and says which port is busy. It only reports success once the server answers on its port. `PORT` and the other environment variables work the same way, e.g. `PORT=8080 npm run start:bg`.
+
 Development with auto-restart on file changes:
 
 ```bash

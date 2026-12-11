@@ -5,6 +5,10 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
+    "start:bg": "node bg.js start",
+    "stop": "node bg.js stop",
+    "status": "node bg.js status",
+    "restart": "node bg.js restart",
     "dev": "node --watch server.js"
   },
   "engines": {

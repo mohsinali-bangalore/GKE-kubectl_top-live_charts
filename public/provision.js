@@ -153,12 +153,18 @@ function syncForm() {
   const dbConflict = Boolean(
     target && dedicated && !target.postgresStatefulSetExists && (target.postgresServiceExists || target.postgresSecretExists)
   );
+  // An existing dedicated PostgreSQL keeps its password in Secret postgresql-credentials: the server can reuse it.
+  const canReuseDbPassword = Boolean(target && target.postgresStatefulSetExists && target.postgresSecretExists);
+  // The existing release runs on a dedicated PostgreSQL; "built-in" would make Helm fail on upgrade.
+  const dbSwitchBlocked = Boolean(target && !dedicated && target.release && target.releaseDatabase === "dedicated");
+  const pwLen = els.dbPassword.value.length;
   const dbOk =
-    !dedicated ||
-    (PG_VERSION_RE.test(els.dbVersion.value.trim()) &&
-      PG_STORAGE_RE.test(els.dbStorage.value.trim()) &&
-      els.dbPassword.value.length >= 8 &&
-      !dbConflict);
+    !dbSwitchBlocked &&
+    (!dedicated ||
+      (PG_VERSION_RE.test(els.dbVersion.value.trim()) &&
+        PG_STORAGE_RE.test(els.dbStorage.value.trim()) &&
+        (pwLen >= 8 || (pwLen === 0 && canReuseDbPassword)) &&
+        !dbConflict));
   if (dedicated && target) {
     if (dbConflict) {
       setText(
@@ -169,10 +175,12 @@ function syncForm() {
     } else if (target.postgresStatefulSetExists) {
       setText(
         els.dbStatus,
-        `StatefulSet "${target.postgresName}" already exists — it will be reused unchanged. The password must match the existing artifactory user's password (it is verified before Artifactory is installed).`,
+        canReuseDbPassword
+          ? `StatefulSet "${target.postgresName}" already exists — it will be reused unchanged. Leave the password blank to reuse the one stored in Secret postgresql-credentials (or type it; it is verified before Artifactory is installed).`
+          : `StatefulSet "${target.postgresName}" already exists — it will be reused unchanged. The password must match the existing artifactory user's password (it is verified before Artifactory is installed).`,
         "warn-text"
       );
-    } else if (els.dbPassword.value && els.dbPassword.value.length < 8) {
+    } else if (pwLen > 0 && pwLen < 8) {
       setText(els.dbStatus, "Password must be at least 8 characters.", "err-text");
     } else {
       setText(els.dbStatus, "A new PostgreSQL will be created with this password.", "ok-text");
@@ -180,9 +188,14 @@ function syncForm() {
   } else if (!dedicated) {
     setText(els.dbStatus, "");
   }
-  els.dbHint.textContent = dedicated
-    ? "A separate PostgreSQL StatefulSet is created and verified first; Artifactory's built-in database is disabled."
-    : "The chart's own PostgreSQL subchart is used; its version is pinned by the chart.";
+  els.dbHint.textContent = dbSwitchBlocked
+    ? `The existing Helm release uses a dedicated PostgreSQL ("${target.postgresName}"). Select "Dedicated" — switching it to the built-in database is not supported (Helm fails on upgrade).`
+    : dedicated
+      ? "A separate PostgreSQL StatefulSet is created and verified first; Artifactory's built-in database is disabled."
+      : "The chart's own PostgreSQL subchart is used; its version is pinned by the chart.";
+  els.dbHint.classList.toggle("err-text", dbSwitchBlocked);
+  els.dbHint.classList.toggle("muted", !dbSwitchBlocked);
+  els.dbPassword.placeholder = canReuseDbPassword ? "blank = reuse stored password" : "8+ characters";
   for (const el of [els.pullSecret, els.regSame, els.regUser, els.regPass]) el.disabled = running;
   els.regTest.disabled = running || !(registryCreds().username && registryCreds().password);
 
@@ -212,7 +225,7 @@ function updateReleaseStatus() {
     setText(
       els.releaseStatus,
       `Helm release "${target.releaseName}" already exists in this namespace (status: ${target.release.status}) — it will be upgraded.` +
-        (els.dbMode.value === "dedicated"
+        (els.dbMode.value === "dedicated" && target.releaseDatabase !== "dedicated"
           ? " Warning: switching an existing release to a dedicated database does not migrate its data."
           : ""),
       "warn-text"
@@ -221,6 +234,9 @@ function updateReleaseStatus() {
     setText(els.releaseStatus, `Helm release "${target.releaseName}" will be installed.`, "ok-text");
   }
 }
+
+/** True once the user changed the database type by hand for the current namespace (stop auto-selecting). */
+let dbModeTouched = false;
 
 function renderTarget() {
   if (!target) {
@@ -231,6 +247,11 @@ function renderTarget() {
     els.joinKey.placeholder = "hex string, 32 / 48 / 64 chars";
     syncForm();
     return;
+  }
+
+  // Re-provisioning an existing release: default to the database type it already runs on.
+  if (target.release && target.releaseDatabase && !dbModeTouched && els.dbMode.value !== target.releaseDatabase) {
+    els.dbMode.value = target.releaseDatabase;
   }
 
   els.masterName.textContent = `(${target.masterKeySecretName})`;
@@ -607,10 +628,16 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !els.backdrop.hidden && !running) closeDialog();
 });
 
-els.ns?.addEventListener("input", schedulePreflight);
+els.ns?.addEventListener("input", () => {
+  dbModeTouched = false; // a different namespace: go back to following the release's own database type
+  schedulePreflight();
+});
 els.version?.addEventListener("input", syncForm);
 els.tlsMode?.addEventListener("change", syncForm);
-els.dbMode?.addEventListener("change", syncForm);
+els.dbMode?.addEventListener("change", () => {
+  dbModeTouched = true;
+  syncForm();
+});
 els.dbVersion?.addEventListener("input", syncForm);
 els.dbStorage?.addEventListener("input", syncForm);
 els.dbPassword?.addEventListener("input", syncForm);

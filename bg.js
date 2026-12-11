@@ -145,11 +145,27 @@ function stop() {
   const pid = runningPid();
   if (!pid) {
     console.log("Not running.");
-    return;
+    return null;
   }
   process.kill(pid, "SIGTERM");
   fs.rmSync(pidFile, { force: true });
   console.log(`Stopped (pid ${pid}).`);
+  return pid;
+}
+
+/**
+ * After a stop, the process can take a moment to exit and release its listening socket (the kernel holds it in
+ * TIME_WAIT). Wait until the port is actually free so a restart doesn't trip the "port already in use" check.
+ * @returns {Promise<boolean>} false if it was still held when the deadline passed
+ */
+async function waitForPortFree(pid, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await portInUse())) return true;
+    if (pid && alive(pid)) process.kill(pid, "SIGTERM"); // in case the first signal was missed
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return !(await portInUse());
 }
 
 switch (action) {
@@ -165,10 +181,19 @@ switch (action) {
     if (!pid) process.exitCode = 1;
     break;
   }
-  case "restart":
-    stop();
+  case "restart": {
+    const stopped = stop();
+    if (stopped && !(await waitForPortFree(stopped))) {
+      console.error(
+        `Port ${PORT} is still in use 8s after stopping pid ${stopped}, so the server was NOT started.\n` +
+          `  Find what holds it: lsof -nP -iTCP:${PORT} -sTCP:LISTEN`
+      );
+      process.exitCode = 1;
+      break;
+    }
     await start();
     break;
+  }
   default:
     console.error(`Unknown action "${action}". Use: start (default) | stop | status | restart`);
     process.exitCode = 2;

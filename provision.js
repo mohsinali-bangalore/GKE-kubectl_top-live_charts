@@ -21,6 +21,7 @@ import {
   dedicatedDbValuesLines,
 } from "./postgres.js";
 import { checkRegistryLogin } from "./registry.js";
+import { existingKeys, parseValues } from "./values-check.js";
 
 /**
  * Provisioning: namespace + master/join key secrets + JFrog Artifactory (Helm).
@@ -40,6 +41,8 @@ export const IMAGE_REGISTRY = process.env.JFROG_IMAGE_REGISTRY || "releases-auth
 export const DEFAULT_PULL_SECRET = process.env.IMAGE_PULL_SECRET_NAME || "auth-releases";
 
 const RELEASE_NAME = process.env.ARTIFACTORY_RELEASE_NAME || "artifactory";
+/** StatefulSet / Secret created by the Artifactory chart's own PostgreSQL subchart. */
+const BUILTIN_PG_NAME = `${RELEASE_NAME}-postgresql`;
 const CHART_NAME = "artifactory";
 /** Upstream used when you supply a username/password instead of a configured Helm repo. */
 const CHART_REPO_URL = process.env.JFROG_CHART_REPO_URL || "https://charts.jfrog.io";
@@ -155,7 +158,7 @@ async function listNamespaceResources(ns) {
 /**
  * Status of the Helm release, read from Helm's own release Secrets (labels owner=helm,name=<release>,status,version).
  * `helm status` has to download and decode the whole release (≈10s for Artifactory); this is one cheap metadata call.
- * @returns {Promise<{ status: string, chart: null }|null>} null when there is no release
+ * @returns {Promise<{ status: string, chart: null, revision: number }|null>} null when there is no release
  */
 async function helmReleaseFromLabels(ns) {
   const r = await exec("kubectl", [
@@ -169,7 +172,7 @@ async function helmReleaseFromLabels(ns) {
     const version = Number(/(?:^|,)version=(\d+)/.exec(labels)?.[1]);
     if (status && Number.isFinite(version) && (!best || version > best.version)) best = { version, status };
   }
-  return best ? { status: best.status, chart: null } : null;
+  return best ? { status: best.status, chart: null, revision: best.version } : null;
 }
 
 /**
@@ -202,6 +205,8 @@ async function inspectTarget(ns, pullSecretName = DEFAULT_PULL_SECRET) {
     postgresStatefulSetExists: false,
     postgresServiceExists: false,
     postgresSecretExists: false,
+    /** Which database the existing Helm release uses: "dedicated" | "builtin" | null (no release / can't tell). */
+    releaseDatabase: null,
     masterKeySecretName: MASTER_KEY_SECRET,
     joinKeySecretName: JOIN_KEY_SECRET,
     releaseName: RELEASE_NAME,
@@ -243,16 +248,17 @@ async function inspectTarget(ns, pullSecretName = DEFAULT_PULL_SECRET) {
     let res = listing;
     if (!res) {
       // Combined listing not permitted/failed: fall back to individual (still parallel) lookups.
-      const [m, j, ps, pgSecret, pgSts, pgSvc] = await Promise.all([
+      const [m, j, ps, pgSecret, pgSts, pgSvc, bSts] = await Promise.all([
         kubectlExists(["secret", MASTER_KEY_SECRET, "-n", ns]),
         kubectlExists(["secret", JOIN_KEY_SECRET, "-n", ns]),
         kubectlExists(["secret", pullSecretName, "-n", ns]),
         kubectlExists(["secret", POSTGRES_SECRET, "-n", ns]),
         kubectlExists(["statefulset", POSTGRES_NAME, "-n", ns]),
         kubectlExists(["service", POSTGRES_NAME, "-n", ns]),
+        kubectlExists(["statefulset", BUILTIN_PG_NAME, "-n", ns]),
       ]).catch((e) => {
         fail(e);
-        return [false, false, false, false, false, false];
+        return [false, false, false, false, false, false, false];
       });
       res = [
         ...(m ? [{ kind: "Secret", name: MASTER_KEY_SECRET, type: "" }] : []),
@@ -261,6 +267,7 @@ async function inspectTarget(ns, pullSecretName = DEFAULT_PULL_SECRET) {
         ...(pgSecret ? [{ kind: "Secret", name: POSTGRES_SECRET, type: "" }] : []),
         ...(pgSts ? [{ kind: "StatefulSet", name: POSTGRES_NAME, type: "" }] : []),
         ...(pgSvc ? [{ kind: "Service", name: POSTGRES_NAME, type: "" }] : []),
+        ...(bSts ? [{ kind: "StatefulSet", name: BUILTIN_PG_NAME, type: "" }] : []),
       ];
     }
     const has = (kind, name) => res.find((x) => x.kind === kind && x.name === name);
@@ -289,6 +296,13 @@ async function inspectTarget(ns, pullSecretName = DEFAULT_PULL_SECRET) {
     }
 
     info.release = release || null;
+
+    // Which database does the existing release use? (decides what a re-provision may do; see POST handler)
+    const builtinPg = Boolean(has("StatefulSet", BUILTIN_PG_NAME) || has("Secret", BUILTIN_PG_NAME));
+    if (info.release) {
+      if (info.postgresStatefulSetExists && !builtinPg) info.releaseDatabase = "dedicated";
+      else if (builtinPg && !info.postgresStatefulSetExists) info.releaseDatabase = "builtin";
+    }
   }
 
   return info;
@@ -468,7 +482,7 @@ function helmValueArgs(job, valuesFile) {
 async function runJob(
   job,
   target,
-  { masterKey, joinKey, chartPassword, registryUsername, registryPassword, customValues, dbPassword, registryNote = "" }
+  { masterKey, joinKey, chartPassword, registryUsername, registryPassword, customValues, dbPassword, registryNote = "", dbNote = "" }
 ) {
   const secrets = [masterKey, joinKey, chartPassword, registryPassword, dbPassword].filter(Boolean);
   const clean = (s) => {
@@ -626,7 +640,8 @@ async function runJob(
 
     // 5. Dedicated PostgreSQL (created and verified BEFORE Artifactory is installed)
     if (job.database.mode === "dedicated") {
-      if (target.release) {
+      if (dbNote) log(dbNote);
+      if (target.release && target.releaseDatabase !== "dedicated") {
         log(
           "WARNING: a Helm release named " +
             RELEASE_NAME +
@@ -795,6 +810,45 @@ async function readPullSecretCreds(ns, name) {
   return null;
 }
 
+/**
+ * Password of the `artifactory` DB user of an existing dedicated PostgreSQL, taken from the init SQL we stored in
+ * Secret postgresql-credentials (`CREATE USER artifactory WITH PASSWORD '...'`). Server-side only.
+ * @returns {Promise<string|null>}
+ */
+async function readDedicatedDbPassword(ns) {
+  const r = await exec("kubectl", ["get", "secret", POSTGRES_SECRET, "-n", ns, "-o", "jsonpath={.data.init-artifactory\\.sql}"]);
+  if (r.code !== 0 || !r.out.trim()) return null;
+  try {
+    const sql = Buffer.from(r.out.trim(), "base64").toString("utf8");
+    const m = /CREATE USER \S+ WITH PASSWORD '((?:[^']|'')*)'\s*;/.exec(sql);
+    return m ? m[1].replace(/''/g, "'") : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Key paths in the custom values file that are already set in the deployed release's values.
+ * Reads the release's user-supplied values with `helm get values --revision N` (single revision = one Secret read;
+ * without --revision Helm loads the whole release history, which is ~10x slower for Artifactory).
+ * Only key paths leave this function, never values.
+ * @returns {Promise<string[]>}
+ */
+async function customKeysAlreadyDeployed(ns, revision, customValuesText) {
+  const custom = parseValues(customValuesText); // throws on invalid YAML (message contains no values)
+  const args = ["get", "values", RELEASE_NAME, "-n", ns, "-o", "json"];
+  if (revision) args.push("--revision", String(revision));
+  const r = await exec("helm", args, { timeoutMs: HELM_TIMEOUT_MS });
+  if (r.code !== 0) throw new Error(`could not read the values of the deployed release: ${msg(r)}`);
+  let deployed;
+  try {
+    deployed = JSON.parse(r.out);
+  } catch {
+    throw new Error("could not parse the values of the deployed release");
+  }
+  return existingKeys(custom, deployed);
+}
+
 export function registerProvisionRoutes(app) {
   app.get("/api/provision/config", async (_req, res) => {
     const errors = [];
@@ -954,7 +1008,8 @@ export function registerProvisionRoutes(app) {
       const dbVersion = String(req.body?.dbVersion ?? DEFAULT_PG_VERSION).trim();
       const dbStorage = String(req.body?.dbStorage ?? DEFAULT_PG_STORAGE).trim();
       dbPassword = String(req.body?.dbPassword ?? "");
-      const dbErr = checkPgVersion(dbVersion) || checkPgStorage(dbStorage) || checkDbPassword(dbPassword);
+      // A blank password is allowed when a dedicated PostgreSQL already exists (the stored one is reused; see below).
+      const dbErr = checkPgVersion(dbVersion) || checkPgStorage(dbStorage) || (dbPassword ? checkDbPassword(dbPassword) : null);
       if (dbErr) return res.status(400).json({ error: dbErr });
       database = { mode: dbMode, version: dbVersion, storage: dbStorage };
     }
@@ -990,6 +1045,50 @@ export function registerProvisionRoutes(app) {
           `Namespace ${ns} already has a Service "${POSTGRES_NAME}" or Secret "${POSTGRES_SECRET}" but no StatefulSet "${POSTGRES_NAME}". ` +
           "Remove or rename them first, or choose the built-in database.",
       });
+    }
+
+    // Re-provisioning a release that uses a dedicated PostgreSQL with "built-in" would enable the chart's PostgreSQL
+    // subchart on an upgrade, which Helm refuses ("PASSWORDS ERROR: You must provide your current passwords").
+    if (database.mode === "builtin" && target.releaseDatabase === "dedicated") {
+      return res.status(409).json({
+        error:
+          `The Helm release in ${ns} uses a dedicated PostgreSQL ("${POSTGRES_NAME}"). Select "Dedicated PostgreSQL" ` +
+          "when re-provisioning it — switching it to the chart's built-in database is not supported (Helm would fail).",
+      });
+    }
+
+    let dbNote = "";
+    if (database.mode === "dedicated" && !dbPassword) {
+      if (target.postgresStatefulSetExists && target.postgresSecretExists) {
+        dbPassword = (await readDedicatedDbPassword(ns)) || "";
+        if (dbPassword) dbNote = `Reusing the ${DB_USER} database password stored in Secret ${POSTGRES_SECRET}.`;
+      }
+      if (!dbPassword) {
+        return res.status(400).json({
+          error: target.postgresStatefulSetExists
+            ? `Enter the password of the existing "${DB_USER}" database user (it could not be read from Secret ${POSTGRES_SECRET}).`
+            : "Database password must be 8–128 characters",
+        });
+      }
+    }
+
+    // Custom values may only ADD keys to an existing release: refuse keys the deployed release already sets.
+    if (customValues && target.release) {
+      let clashes;
+      try {
+        clashes = await customKeysAlreadyDeployed(ns, target.release.revision, customValues);
+      } catch (e) {
+        return res.status(400).json({ error: `Custom values check failed: ${String(e.message || e)}` });
+      }
+      if (clashes.length) {
+        const shown = clashes.slice(0, 15).join(", ");
+        const more = clashes.length > 15 ? ` … and ${clashes.length - 15} more` : "";
+        return res.status(409).json({
+          error:
+            `Custom values already exist in the deployed Helm release "${RELEASE_NAME}" in ${ns}: ${shown}${more}. ` +
+            "Remove them from the file — only keys that are not already set can be added.",
+        });
+      }
     }
 
     if (!target.masterKeySecretExists && !HEX_KEY_RE.test(masterKey)) {
@@ -1068,6 +1167,7 @@ export function registerProvisionRoutes(app) {
       customValues,
       dbPassword,
       registryNote,
+      dbNote,
     }).catch((e) => {
       job.status = "failed";
       job.error = String(e.message || e);

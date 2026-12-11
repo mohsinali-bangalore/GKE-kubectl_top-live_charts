@@ -20,6 +20,7 @@ import {
   postgresManifestList,
   dedicatedDbValuesLines,
 } from "./postgres.js";
+import { checkRegistryLogin } from "./registry.js";
 
 /**
  * Provisioning: namespace + master/join key secrets + JFrog Artifactory (Helm).
@@ -127,7 +128,57 @@ async function listHelmRepos() {
   }
 }
 
-/** Gather everything the UI / job needs to know about the target before changing anything. */
+/**
+ * One `kubectl get` for everything we care about in the namespace (names/kinds/types only — no secret data):
+ * Secret + StatefulSet + Service. Returns null when the combined call fails (e.g. RBAC on `list`), so the caller
+ * can fall back to individual `get`s.
+ * @returns {Promise<Array<{ kind: string, name: string, type: string }>|null>}
+ */
+async function listNamespaceResources(ns) {
+  // Default (table) output is built server-side from object metadata only, which is much cheaper than
+  // `-o json|jsonpath|name` — those make the API server ship every Secret's full payload (Helm release secrets are huge).
+  const r = await exec("kubectl", ["get", "secrets,statefulsets,services", "-n", ns, "--no-headers"]);
+  if (r.code !== 0) return null;
+  const kinds = { secret: "Secret", statefulset: "StatefulSet", service: "Service" };
+  const out = [];
+  for (const line of r.out.split("\n")) {
+    const cols = line.trim().split(/\s+/);
+    const m = /^([a-z]+)(?:\.[a-z0-9.]+)?\/(.+)$/.exec(cols[0] || "");
+    const kind = m && kinds[m[1]];
+    if (!kind) continue;
+    // Secret table columns: NAME TYPE DATA AGE
+    out.push({ kind, name: m[2], type: kind === "Secret" ? cols[1] || "" : "" });
+  }
+  return out;
+}
+
+/**
+ * Status of the Helm release, read from Helm's own release Secrets (labels owner=helm,name=<release>,status,version).
+ * `helm status` has to download and decode the whole release (≈10s for Artifactory); this is one cheap metadata call.
+ * @returns {Promise<{ status: string, chart: null }|null>} null when there is no release
+ */
+async function helmReleaseFromLabels(ns) {
+  const r = await exec("kubectl", [
+    "get", "secrets", "-n", ns, "-l", `owner=helm,name=${RELEASE_NAME}`, "--no-headers", "--show-labels",
+  ]);
+  if (r.code !== 0) throw new Error(`helm release lookup: ${msg(r)}`);
+  let best = null;
+  for (const line of r.out.split("\n")) {
+    const labels = line.trim().split(/\s+/).pop() || "";
+    const status = /(?:^|,)status=([^,]+)/.exec(labels)?.[1];
+    const version = Number(/(?:^|,)version=(\d+)/.exec(labels)?.[1]);
+    if (status && Number.isFinite(version) && (!best || version > best.version)) best = { version, status };
+  }
+  return best ? { status: best.status, chart: null } : null;
+}
+
+/**
+ * Gather everything the UI / job needs to know about the target before changing anything.
+ *
+ * Latency matters here: every kubectl/helm call costs roughly one API round trip (~1s on GKE), and this runs
+ * while the user types. So the independent lookups run in parallel and the in-namespace checks are batched into
+ * a single `kubectl get`, making the cost ≈ one round trip instead of ten in a row.
+ */
 async function inspectTarget(ns, pullSecretName = DEFAULT_PULL_SECRET) {
   const info = {
     namespace: ns,
@@ -156,72 +207,88 @@ async function inspectTarget(ns, pullSecretName = DEFAULT_PULL_SECRET) {
     releaseName: RELEASE_NAME,
     errors: [],
   };
+  const fail = (e) => {
+    info.errors.push(String(e?.message || e));
+    return null; // keeps Promise.all results well-typed: "no result"
+  };
 
-  try {
-    const r = await exec("kubectl", ["config", "current-context"]);
-    if (r.code === 0) info.context = r.out.trim();
-    else info.errors.push(`kubectl context: ${msg(r)}`);
-  } catch (e) {
-    info.errors.push(String(e.message || e));
-  }
+  // Everything below is independent of each other, so fire it all at once.
+  // (Querying a namespace that doesn't exist is harmless: the in-namespace calls just come back empty.)
+  const tasks = [
+    // kube context
+    exec("kubectl", ["config", "current-context"]).then((r) => {
+      if (r.code === 0) info.context = r.out.trim();
+      else info.errors.push(`kubectl context: ${msg(r)}`);
+    }),
+    // helm available?
+    exec("helm", ["version", "--short"]).then((r) => {
+      if (r.code === 0) info.helmVersion = r.out.trim();
+      else info.errors.push(`helm: ${msg(r)}`);
+    }),
+    // does the namespace exist?
+    kubectlExists(["namespace", ns]).then((exists) => {
+      info.namespaceExists = exists;
+    }),
+    // secrets / statefulsets / services in one call
+    listNamespaceResources(ns),
+    // pull-secret credentials (only the registry host names are inspected; quietly empty if it doesn't exist)
+    exec("kubectl", ["get", "secret", pullSecretName, "-n", ns, "-o", "jsonpath={.data.\\.dockerconfigjson}"]),
+    // existing Helm release
+    helmReleaseFromLabels(ns),
+  ].map((p) => p.catch(fail));
 
-  try {
-    const r = await exec("helm", ["version", "--short"]);
-    if (r.code === 0) info.helmVersion = r.out.trim();
-    else info.errors.push(`helm: ${msg(r)}`);
-  } catch (e) {
-    info.errors.push(String(e.message || e));
-  }
+  const [, , , listing, pullData, release] = await Promise.all(tasks);
 
-  try {
-    info.namespaceExists = await kubectlExists(["namespace", ns]);
-    if (info.namespaceExists) {
-      info.masterKeySecretExists = await kubectlExists(["secret", MASTER_KEY_SECRET, "-n", ns]);
-      info.joinKeySecretExists = await kubectlExists(["secret", JOIN_KEY_SECRET, "-n", ns]);
-      info.postgresStatefulSetExists = await kubectlExists(["statefulset", POSTGRES_NAME, "-n", ns]);
-      info.postgresServiceExists = await kubectlExists(["service", POSTGRES_NAME, "-n", ns]);
-      info.postgresSecretExists = await kubectlExists(["secret", POSTGRES_SECRET, "-n", ns]);
-      info.pullSecretExists = await kubectlExists(["secret", pullSecretName, "-n", ns]);
-      if (info.pullSecretExists) {
-        const t = await exec("kubectl", ["get", "secret", pullSecretName, "-n", ns, "-o", "jsonpath={.type}"]);
-        if (t.code === 0) info.pullSecretType = t.out.trim();
-        const d = await exec("kubectl", ["get", "secret", pullSecretName, "-n", ns, "-o", "jsonpath={.data.\\.dockerconfigjson}"]);
-        if (d.code === 0 && d.out.trim()) {
-          try {
-            const cfg = JSON.parse(Buffer.from(d.out.trim(), "base64").toString("utf8"));
-            info.pullSecretHasRegistry = Object.keys(cfg?.auths || {}).some((k) => k.includes(IMAGE_REGISTRY));
-          } catch {
-            info.pullSecretHasRegistry = false;
-          }
-        } else {
-          info.pullSecretHasRegistry = false;
-        }
-      }
-      const ds = await exec("kubectl", [
-        "get",
-        "secrets",
-        "-n",
-        ns,
-        "--field-selector",
-        "type=kubernetes.io/dockerconfigjson",
-        "-o",
-        "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}",
-      ]);
-      if (ds.code === 0) info.dockerSecrets = ds.out.split("\n").map((x) => x.trim()).filter(Boolean);
-      const r = await exec("helm", ["status", RELEASE_NAME, "-n", ns, "-o", "json"]);
-      if (r.code === 0) {
+  if (info.namespaceExists) {
+    let res = listing;
+    if (!res) {
+      // Combined listing not permitted/failed: fall back to individual (still parallel) lookups.
+      const [m, j, ps, pgSecret, pgSts, pgSvc] = await Promise.all([
+        kubectlExists(["secret", MASTER_KEY_SECRET, "-n", ns]),
+        kubectlExists(["secret", JOIN_KEY_SECRET, "-n", ns]),
+        kubectlExists(["secret", pullSecretName, "-n", ns]),
+        kubectlExists(["secret", POSTGRES_SECRET, "-n", ns]),
+        kubectlExists(["statefulset", POSTGRES_NAME, "-n", ns]),
+        kubectlExists(["service", POSTGRES_NAME, "-n", ns]),
+      ]).catch((e) => {
+        fail(e);
+        return [false, false, false, false, false, false];
+      });
+      res = [
+        ...(m ? [{ kind: "Secret", name: MASTER_KEY_SECRET, type: "" }] : []),
+        ...(j ? [{ kind: "Secret", name: JOIN_KEY_SECRET, type: "" }] : []),
+        ...(ps ? [{ kind: "Secret", name: pullSecretName, type: "" }] : []),
+        ...(pgSecret ? [{ kind: "Secret", name: POSTGRES_SECRET, type: "" }] : []),
+        ...(pgSts ? [{ kind: "StatefulSet", name: POSTGRES_NAME, type: "" }] : []),
+        ...(pgSvc ? [{ kind: "Service", name: POSTGRES_NAME, type: "" }] : []),
+      ];
+    }
+    const has = (kind, name) => res.find((x) => x.kind === kind && x.name === name);
+    info.masterKeySecretExists = Boolean(has("Secret", MASTER_KEY_SECRET));
+    info.joinKeySecretExists = Boolean(has("Secret", JOIN_KEY_SECRET));
+    info.postgresSecretExists = Boolean(has("Secret", POSTGRES_SECRET));
+    info.postgresStatefulSetExists = Boolean(has("StatefulSet", POSTGRES_NAME));
+    info.postgresServiceExists = Boolean(has("Service", POSTGRES_NAME));
+    const pull = has("Secret", pullSecretName);
+    info.pullSecretExists = Boolean(pull);
+    info.dockerSecrets = res
+      .filter((x) => x.kind === "Secret" && x.type === "kubernetes.io/dockerconfigjson")
+      .map((x) => x.name);
+
+    if (pull) {
+      info.pullSecretType = pull.type || null;
+      info.pullSecretHasRegistry = false;
+      if (pullData && pullData.code === 0 && pullData.out.trim()) {
         try {
-          const j = JSON.parse(r.out);
-          info.release = { status: j?.info?.status || "unknown", chart: j?.chart?.metadata?.version || null };
+          const cfg = JSON.parse(Buffer.from(pullData.out.trim(), "base64").toString("utf8"));
+          info.pullSecretHasRegistry = Object.keys(cfg?.auths || {}).some((k) => k.includes(IMAGE_REGISTRY));
         } catch {
-          info.release = { status: "unknown", chart: null };
+          /* leave false */
         }
-      } else if (!/not found/i.test(r.err)) {
-        info.errors.push(`helm status: ${msg(r)}`);
       }
     }
-  } catch (e) {
-    info.errors.push(String(e.message || e));
+
+    info.release = release || null;
   }
 
   return info;
@@ -401,7 +468,7 @@ function helmValueArgs(job, valuesFile) {
 async function runJob(
   job,
   target,
-  { masterKey, joinKey, chartPassword, registryUsername, registryPassword, customValues, dbPassword }
+  { masterKey, joinKey, chartPassword, registryUsername, registryPassword, customValues, dbPassword, registryNote = "" }
 ) {
   const secrets = [masterKey, joinKey, chartPassword, registryPassword, dbPassword].filter(Boolean);
   const clean = (s) => {
@@ -533,6 +600,7 @@ async function runJob(
     // 4. image pull secret for the authenticated registry
     current = "pullsecret";
     step("pullsecret", "running");
+    if (registryNote) log(registryNote);
     if (target.pullSecretExists) {
       log(`Image pull secret ${psName} already exists in ${ns}; using it unchanged.`);
       if (target.pullSecretType && target.pullSecretType !== "kubernetes.io/dockerconfigjson") {
@@ -701,6 +769,29 @@ function checkNamespace(ns) {
     return "Invalid namespace (lowercase letters, digits and '-', max 63 chars)";
   }
   if (ns.startsWith("kube-")) return "Provisioning into kube-* namespaces is not allowed";
+  return null;
+}
+
+/**
+ * Read the credentials stored for IMAGE_REGISTRY in an existing pull secret (server-side only — never sent to the client).
+ * @returns {Promise<{ username: string, password: string }|null>}
+ */
+async function readPullSecretCreds(ns, name) {
+  const r = await exec("kubectl", ["get", "secret", name, "-n", ns, "-o", "jsonpath={.data.\\.dockerconfigjson}"]);
+  if (r.code !== 0 || !r.out.trim()) return null;
+  try {
+    const cfg = JSON.parse(Buffer.from(r.out.trim(), "base64").toString("utf8"));
+    const entry = Object.entries(cfg?.auths || {}).find(([host]) => host.includes(IMAGE_REGISTRY))?.[1];
+    if (!entry) return null;
+    if (entry.username && entry.password) return { username: entry.username, password: entry.password };
+    if (entry.auth) {
+      const decoded = Buffer.from(entry.auth, "base64").toString("utf8");
+      const i = decoded.indexOf(":");
+      if (i > 0) return { username: decoded.slice(0, i), password: decoded.slice(i + 1) };
+    }
+  } catch {
+    /* unreadable secret: nothing to verify */
+  }
   return null;
 }
 
@@ -922,6 +1013,35 @@ export function registerProvisionRoutes(app) {
       }
     }
 
+    // Verify the registry credentials BEFORE changing anything — a bad login only shows up much later as ImagePullBackOff.
+    let registryNote = "";
+    {
+      let creds = null;
+      let what;
+      if (!target.pullSecretExists) {
+        creds = { username: registryUsername, password: registryPassword };
+        what = "The registry credentials you entered";
+      } else if (target.pullSecretHasRegistry) {
+        creds = await readPullSecretCreds(ns, pullSecretName);
+        what = `The credentials in the existing pull secret ${pullSecretName}`;
+      }
+      if (creds) {
+        const chk = await checkRegistryLogin(creds.username, creds.password, { host: IMAGE_REGISTRY });
+        if (chk.result === "invalid" || chk.result === "forbidden") {
+          return res.status(400).json({
+            error:
+              `${what} do not work: ${chk.message}.` +
+              (target.pullSecretExists
+                ? ` Delete the secret (kubectl delete secret ${pullSecretName} -n ${ns}) or pick another secret name so it can be recreated with valid credentials.`
+                : ""),
+          });
+        }
+        if (chk.result === "unreachable") {
+          registryNote = `WARNING: registry login not verified — ${chk.message}. Continuing.`;
+        }
+      }
+    }
+
     if (tls.mode === "secret") {
       // Must exist in the namespace (or be created by this job's namespace step — it can't be), so check up front.
       let found = false;
@@ -947,12 +1067,24 @@ export function registerProvisionRoutes(app) {
       registryPassword: target.pullSecretExists ? "" : registryPassword,
       customValues,
       dbPassword,
+      registryNote,
     }).catch((e) => {
       job.status = "failed";
       job.error = String(e.message || e);
       job.finishedAt = Date.now();
     });
     res.status(202).json({ id: job.id, context: target.context });
+  });
+
+  // Lets the dialog test registry credentials before provisioning (credentials are only forwarded to the registry).
+  app.post("/api/provision/registry-check", sameOriginOnly, async (req, res) => {
+    if (!PROVISION_ENABLED) return res.status(403).json({ error: "Provisioning is disabled" });
+    const username = String(req.body?.username ?? "").trim();
+    const password = String(req.body?.password ?? "");
+    if (!username || !password || username.length > 256 || password.length > 4096 || /[\r\n]/.test(username + password)) {
+      return res.status(400).json({ error: "Enter the registry username and password / identity token" });
+    }
+    res.json(await checkRegistryLogin(username, password, { host: IMAGE_REGISTRY }));
   });
 
   app.get("/api/provision/jobs/:id", (req, res) => {

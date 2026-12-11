@@ -759,6 +759,13 @@ canvas {
   margin: 0.5rem 0 0;
 }
 
+/* Provision dialog error box: bold red so failures (e.g. rejected registry login) stand out. */
+.provision-error {
+  color: var(--danger);
+  font-weight: 700;
+  font-size: 0.95rem;
+}
+
 .logs-stop-btn {
   font-size: 0.85rem;
   padding: 0.35rem 0.65rem;
@@ -1118,6 +1125,11 @@ canvas {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: #0f151d;
+}
+
+/* Author `display` rules (flex/grid/…) beat the UA `[hidden]` style, so enforce it inside the dialog. */
+#modal-provision-backdrop [hidden] {
+  display: none !important;
 }
 
 .provision-sql {

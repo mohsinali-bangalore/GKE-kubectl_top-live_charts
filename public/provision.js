@@ -59,6 +59,8 @@ const els = {
   regPassGroup: $("provision-reg-pass-group"),
   regUser: $("provision-reg-user"),
   regPass: $("provision-reg-pass"),
+  regTest: $("provision-reg-test"),
+  regTestStatus: $("provision-reg-test-status"),
   chartSource: $("provision-chart-source"),
   chartHint: $("provision-chart-hint"),
   repoGroup: $("provision-repo-group"),
@@ -82,6 +84,8 @@ const els = {
 let target = null;
 let preflightTimer = null;
 let preflightSeq = 0;
+/** Aborts the in-flight preflight request when a newer one starts (or the form becomes invalid). */
+let preflightAbort = null;
 let pollTimer = null;
 let running = false;
 
@@ -180,6 +184,7 @@ function syncForm() {
     ? "A separate PostgreSQL StatefulSet is created and verified first; Artifactory's built-in database is disabled."
     : "The chart's own PostgreSQL subchart is used; its version is pinned by the chart.";
   for (const el of [els.pullSecret, els.regSame, els.regUser, els.regPass]) el.disabled = running;
+  els.regTest.disabled = running || !(registryCreds().username && registryCreds().password);
 
   syncValuesUi();
   updateReleaseStatus();
@@ -281,6 +286,8 @@ function renderTarget() {
 async function runPreflight() {
   const ns = els.ns.value.trim();
   const seq = ++preflightSeq;
+  preflightAbort?.abort();
+  preflightAbort = null;
   target = null;
   if (!ns || !NS_RE.test(ns) || ns.startsWith("kube-")) {
     setText(els.nsStatus, ns ? "Invalid namespace (lowercase letters, digits, '-'; not kube-*)." : "", ns ? "err-text" : "");
@@ -290,7 +297,10 @@ async function runPreflight() {
   setText(els.nsStatus, "Checking cluster…");
   try {
     const pullSecret = els.pullSecret.value.trim() || "auth-releases";
-    const r = await fetch(`/api/provision/artifactory/preflight?${new URLSearchParams({ namespace: ns, pullSecret })}`);
+    preflightAbort = new AbortController();
+    const r = await fetch(`/api/provision/artifactory/preflight?${new URLSearchParams({ namespace: ns, pullSecret })}`, {
+      signal: preflightAbort.signal,
+    });
     const j = await r.json();
     if (seq !== preflightSeq) return;
     if (!r.ok) throw new Error(j.error || r.statusText);
@@ -404,6 +414,32 @@ function registryCreds() {
   return same
     ? { username: els.chartUser.value.trim(), password: els.chartPass.value }
     : { username: els.regUser.value.trim(), password: els.regPass.value };
+}
+
+let regTestSeq = 0;
+/** Ask the server to try the entered registry credentials against the registry (the same login the kubelet does). */
+async function testRegistryLogin() {
+  const { username, password } = registryCreds();
+  if (!username || !password) return;
+  const seq = ++regTestSeq;
+  els.regTest.disabled = true;
+  setText(els.regTestStatus, "Testing login…");
+  try {
+    const r = await fetch("/api/provision/registry-check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (seq !== regTestSeq) return;
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    const cls = j.result === "ok" ? "ok-text" : j.result === "invalid" || j.result === "forbidden" ? "err-text" : "warn-text";
+    setText(els.regTestStatus, (j.result === "ok" ? "✓ " : j.result === "unreachable" || j.result === "unknown" ? "⚠ " : "✗ ") + j.message, cls);
+  } catch (e) {
+    if (seq === regTestSeq) setText(els.regTestStatus, String(e.message || e), "err-text");
+  } finally {
+    if (seq === regTestSeq) syncForm();
+  }
 }
 
 async function submit(ev) {
@@ -611,6 +647,10 @@ els.pullSecret?.addEventListener("input", () => {
   if (els.ns.value.trim()) schedulePreflight();
   else syncForm();
 });
+els.regTest?.addEventListener("click", testRegistryLogin);
+for (const el of [els.regUser, els.regPass, els.regSame, els.chartUser, els.chartPass]) {
+  el?.addEventListener("input", () => setText(els.regTestStatus, ""));
+}
 els.regSame?.addEventListener("change", syncForm);
 els.regUser?.addEventListener("input", syncForm);
 els.regPass?.addEventListener("input", syncForm);

@@ -387,6 +387,10 @@
               <label for="provision-reg-pass">Registry password / identity token</label>
               <input id="provision-reg-pass" type="password" spellcheck="false" autocomplete="new-password" />
             </div>
+            <div class="provision-key-row">
+              <button type="button" id="provision-reg-test">Test login</button>
+              <span id="provision-reg-test-status" class="logs-hint muted"></span>
+            </div>
           </div>
 
           <div class="provision-grid">
@@ -490,7 +494,7 @@ database:
 
         <ol id="provision-steps" class="provision-steps" hidden></ol>
         <pre id="provision-log" class="kubectl-output provision-log" hidden></pre>
-        <p id="provision-error" class="kubectl-modal-error muted" hidden></p>
+        <p id="provision-error" class="kubectl-modal-error provision-error" role="alert" hidden></p>
 
         <div class="kubectl-modal-footer">
           <button type="button" id="provision-close-btn">Close</button>

@@ -162,6 +162,7 @@ Click **Provision Artifactory…** in the controls card. The dialog asks for:
 | **Master key** / **Join key** | Hex string of 32, 48 or 64 chars (**Generate** = `openssl rand -hex 32` equivalent). Only needed if the secret does not already exist |
 | **Helm chart source** | **A configured Helm repo** (dropdown from `helm repo list`; `auth-jfrog` is preselected when present) or **username + password / identity token** for `https://charts.jfrog.io` |
 | **Image pull secret** | Name (default `auth-releases`). If it already exists in the namespace it is reused untouched; otherwise enter a registry username & password (or tick "same as chart repository") and it is created as a `kubernetes.io/dockerconfigjson` secret for `releases-authenticated-docker.jfrog.io` (same result as `kubectl create secret docker-registry`) |
+| **Registry login check** | Before anything is changed, the credentials (the ones you entered, or those stored in an existing pull secret) are verified against the registry using the same token flow the kubelet uses. A `401`/`403` stops the provision with a clear message instead of leaving pods in `ImagePullBackOff`; if the registry can't be reached from this server it only logs a warning. The **Test login** button runs the same check on demand |
 | **Custom values.yaml** *(optional)* | Upload a file or paste YAML. Merged on top of the registry/pull-secret values; the dialog's own settings (version, key secrets, TLS) win on conflict. It is rendered with `helm template` first (a bad file fails before anything is created), kept only in a temp file, and never logged |
 | **PostgreSQL database** | **Built-in** (default): the Artifactory chart's own PostgreSQL. **Dedicated**: a separate PostgreSQL deployed and verified *before* Artifactory — choose the **version** (13–17, e.g. `16` or `16.4`), **storage size** (default `50Gi`) and the password for the `artifactory` user (**Generate** available) |
 | **TLS (nginx)** | Self-signed (dev/test, default), HTTP only, or an existing `kubernetes.io/tls` secret. The current chart refuses to install without one of these |
@@ -234,6 +235,7 @@ Extra env vars: `PROVISION_ENABLED` (`false` disables all write endpoints), `MAS
 | `GET` | `/api/provision/config` | kube context, helm version, secret names, configured Helm repos |
 | `GET` | `/api/provision/artifactory/preflight?namespace=&pullSecret=` | What already exists in the namespace |
 | `POST` | `/api/provision/artifactory` | Start job: `{ namespace, version, masterKey?, joinKey?, tlsMode, tlsSecretName?, chartSource: "repo"\|"credentials", helmRepo?, chartUsername?, chartPassword?, pullSecretName?, registryUsername?, registryPassword?, dbMode?: "builtin"\|"dedicated", dbVersion?, dbStorage?, dbPassword? }` |
+| `POST` | `/api/provision/registry-check` | `{ username, password }` → `{ result: ok\|invalid\|forbidden\|unreachable\|unknown, message }` (credentials go only to the registry) |
 | `GET` | `/api/provision/jobs/:id` | Job steps + log |
 
 ### Status bar
